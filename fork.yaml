@@ -584,6 +584,27 @@ def:
       globs:
         - "mlx/backend/metal/kernels/quantized_nax.h"
         - "mlx/backend/metal/kernels/fp_quantized_nax.h"
+    - title: "NAX small-M K-split affine GEMM and double-buffered NVFP4 GEMM/QMV"
+      description: |
+        Two M5-series NAX quantized Metal kernel optimizations ported from the Muse
+        Glimmer 30B challenge line (`Layr-Labs/mlxfast-muse-glimmer-30b-engine`
+        commits `80b35945` and `9976cc74`):
+        - `qmm_t_nax_staged_ksplit_impl` in `quantized_nax.h`: when `M <= SM` (`M <= 16`)
+          and `(BM / SM) * 16 == BK` (`BM=64, BK=64, BN=64, WM=4, WN=1`), splits each
+          `BK` step into 16-column slices across all 4 simdgroups instead of leaving 3
+          simdgroups idle, then reduces FP32 partial tiles in simdgroup order in
+          threadgroup memory (FP32 throughout; changes only K-reduction summation order
+          for `M <= 16` affine 16-bit products on NAX).
+        - `FPQuantizedNAXBlockLoader::fetch_nvfp4` / `store_nvfp4`, double-buffered
+          `Ws` in `fp_qmm_t_impl` / `fp_qmm_t_nax`, and `dequantize_fp4_x4_scaled` +
+          `M <= 8` peeled 1-ahead prefetch in `fp_qmv_nax` (`fp_quantized_nax.h`):
+          vectorizes NVFP4 (`bits == 4, group_size == 16, !has_global_scale, sizeof(Wtype) == 2`)
+          weight/scale loads and `half2` E2M1 dequantization (0-ULP bit-identical to
+          stock over all 4,096 `(fp8_e4m3, fp4_e2m1)` pairs), guarded by alignment and
+          `K > 0` checks.
+      globs:
+        - "mlx/backend/metal/kernels/quantized_nax.h"
+        - "mlx/backend/metal/kernels/fp_quantized_nax.h"
     - title: "Run-time template of the head-dim split NAX attention"
       description: |
         Upstream's head-dim split attention (`attention_nax_dsplit`, the NAX full-attention

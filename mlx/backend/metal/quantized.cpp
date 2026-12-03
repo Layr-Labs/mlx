@@ -23,6 +23,12 @@ using metal::Gemma4ExpertQMMRouteInput;
 
 namespace {
 
+bool lazy_quantized_templates_enabled() {
+  static const bool enabled =
+      env::get_var("MLX_QUANTIZED_LAZY_TEMPLATE", "") == "1";
+  return enabled;
+}
+
 template <typename... Args>
 auto get_quantized_kernel_wrapped(
     metal::Device& d,
@@ -33,10 +39,17 @@ auto get_quantized_kernel_wrapped(
     int group_size,
     int bits,
     Args... args) {
-  std::string template_def;
-  std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
-  template_def = get_template_definition(
-      name, fname, type, group_size, bits, std::forward<Args>(args)...);
+  auto build_definition = [&]() {
+    std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
+    return get_template_definition(
+        name, fname, type, group_size, bits, std::forward<Args>(args)...);
+  };
+  if (lazy_quantized_templates_enabled()) {
+    // The callback is borrowed only for this synchronous library lookup.
+    std::function<std::string(void)> builder(std::ref(build_definition));
+    return get_quantized_kernel(d, name, builder, mode);
+  }
+  auto template_def = build_definition();
   return get_quantized_kernel(d, name, template_def, mode);
 }
 
@@ -50,10 +63,17 @@ auto get_qmm_nax_kernel_wrapped(
     int group_size,
     int bits,
     Args... args) {
-  std::string template_def;
-  std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
-  template_def = get_template_definition(
-      name, fname, type, group_size, bits, std::forward<Args>(args)...);
+  auto build_definition = [&]() {
+    std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
+    return get_template_definition(
+        name, fname, type, group_size, bits, std::forward<Args>(args)...);
+  };
+  if (lazy_quantized_templates_enabled()) {
+    // The callback is borrowed only for this synchronous library lookup.
+    std::function<std::string(void)> builder(std::ref(build_definition));
+    return get_qmm_nax_kernel(d, name, builder, mode);
+  }
+  auto template_def = build_definition();
   return get_qmm_nax_kernel(d, name, template_def, mode);
 }
 

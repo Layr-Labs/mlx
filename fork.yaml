@@ -85,6 +85,17 @@ def:
         - "mlx/backend/common/command_buffer_limits.h"
         - "mlx/backend/metal/device.h"
         - "mlx/backend/metal/device.cpp"
+    - title: "Lazy template formatting for Metal quantized products"
+      description: |
+        With `MLX_QUANTIZED_LAZY_TEMPLATE=1`, quantized and NAX matrix product
+        lookups format their Metal template declaration only when the JIT needs
+        source on a library cache miss. The precompiled backend looks up the
+        kernel by name. The process reads the setting once. The default is off.
+      globs:
+        - "mlx/backend/metal/quantized.cpp"
+        - "mlx/backend/metal/kernels.h"
+        - "mlx/backend/metal/jit_kernels.cpp"
+        - "mlx/backend/metal/nojit_kernels.cpp"
     - title: "Steel affine quantized matmul: prompt-sized output tiles"
       description: |
         On a GPU without neural accelerators the steel `affine_qmm_t` kernel computed every

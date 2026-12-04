@@ -242,6 +242,15 @@ inline bool qmv_batch_invariant() {
   return invariant_;
 }
 
+// Enable K-split across simdgroups in staged NAX affine qmm when M <= 16.
+// Opt-in (default 0) because 4-way K-split changes FP32 K-reduction summation
+// order at 8 <= M <= 16; disabled automatically when MLX_QMV_BATCH_INVARIANT=1
+// is set.
+inline bool nax_ksplit() {
+  static bool enabled_ = get_var("MLX_NAX_KSPLIT", 0) != 0;
+  return enabled_;
+}
+
 inline bool metal_fast_synch() {
   static bool metal_fast_synch = get_var("MLX_METAL_FAST_SYNCH", 0);
   return metal_fast_synch;

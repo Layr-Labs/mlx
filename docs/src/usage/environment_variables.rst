@@ -153,9 +153,20 @@ Metal
    give a row different bits at some row counts: ``qmv_mma`` for 6 to 16 rows
    of the floating-point modes, and the affine split-K kernel from 8 rows on
    GPUs with neural accelerators. The vector limit is 6 to 33 rows; it
-   depends on the GPU and on the shape. A row alone (``qmv``) can get bits
+   depends on the GPU and on the shape.    A row alone (``qmv``) can get bits
    that are different from the bits of the same row among two or more rows.
    MLX reads this variable once in each process.
+
+.. envvar:: MLX_NAX_KSPLIT
+
+   Enable K-split across all four simdgroups in the staged NAX affine
+   quantized matmul kernel (``qmm_t_nax_staged_ksplit_impl``) when
+   ``M <= 16`` (reachable at ``8 <= M <= 16`` on M5+ GPUs with neural
+   accelerators). The default is ``0`` (opt-in), because 4-way K-split
+   changes the FP32 K-reduction summation order relative to the unsplit
+   staged loop and to ``M > 16`` rows. Set it to ``1`` to opt in. Setting
+   ``MLX_QMV_BATCH_INVARIANT=1`` disables K-split even when ``MLX_NAX_KSPLIT=1``
+   is set. MLX reads this variable once in each process.
 
 Advanced tuning
 ---------------

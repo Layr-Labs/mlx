@@ -25,8 +25,14 @@ if(MLX_BUILD_METAL)
       PROPERTIES TIMEOUT 60 ENVIRONMENT
                  "MLX_METAL_FAST_SYNCH=1;MLX_MAX_OPS_PER_BUFFER=${ops}")
   endforeach()
-  list(APPEND GPU_TEST_SOURCES residency_tests.cpp gptoss_mxfp4_tests.cpp
-       quantized_tile_tests.cpp qmv_batch_invariant_tests.cpp)
+  list(
+    APPEND
+    GPU_TEST_SOURCES
+    residency_tests.cpp
+    gptoss_mxfp4_tests.cpp
+    quantized_tile_tests.cpp
+    qmv_batch_invariant_tests.cpp
+    nax_quantized_kernel_tests.cpp)
   # MLX reads MLX_QMV_BATCH_INVARIANT once in each process, so this entry runs
   # the case again in a new process with the switch on. The tests entries run it
   # with the switch off. The entry fails also if no test case has this name.
@@ -39,6 +45,14 @@ if(MLX_BUILD_METAL)
   set_tests_properties(
     qmv_batch_invariant
     PROPERTIES ENVIRONMENT "MLX_QMV_BATCH_INVARIANT=1" PASS_REGULAR_EXPRESSION
+               "test cases: +1 \\| +1 passed \\| +0 failed")
+  add_test(
+    NAME nax_ksplit_enabled
+    COMMAND tests
+            "--test-case=NAX affine K-split split-K and direct staged routes")
+  set_tests_properties(
+    nax_ksplit_enabled
+    PROPERTIES ENVIRONMENT "MLX_NAX_KSPLIT=1" PASS_REGULAR_EXPRESSION
                "test cases: +1 \\| +1 passed \\| +0 failed")
 endif()
 

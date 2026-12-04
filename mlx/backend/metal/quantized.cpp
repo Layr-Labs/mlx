@@ -57,6 +57,26 @@ auto get_qmm_nax_kernel_wrapped(
   return get_qmm_nax_kernel(d, name, template_def, mode);
 }
 
+template <typename... Args>
+auto get_qmm_nax_kernel_wrapped_fc(
+    metal::Device& d,
+    const std::string& name,
+    const std::string& hash_name,
+    const metal::MTLFCList& func_consts,
+    const std::string& func,
+    const std::string& mode,
+    const std::string& type,
+    int group_size,
+    int bits,
+    Args... args) {
+  std::string template_def;
+  std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
+  template_def = get_template_definition(
+      name, fname, type, group_size, bits, std::forward<Args>(args)...);
+  return get_qmm_nax_kernel(
+      d, name, template_def, mode, hash_name, func_consts);
+}
+
 inline array
 ensure_row_contiguous(const array& x, metal::Device& d, const Stream& s) {
   if (!x.flags().row_contiguous) {
@@ -960,7 +980,8 @@ void qmm_nax(
   int bk = 64;
 
   bool aligned_n = (N % 64 == 0);
-  if (use_qmm_t_nax_staged(x, transpose, aligned_n, mode)) {
+  bool use_staged = use_qmm_t_nax_staged(x, transpose, aligned_n, mode);
+  if (use_staged) {
     wm = 4;
     wn = 1;
     bm = 64;
@@ -996,22 +1017,47 @@ void qmm_nax(
   std::string template_def;
   MTL::ComputePipelineState* kernel;
   if (transpose) {
-    kernel = get_qmm_nax_kernel_wrapped(
-        d,
-        kname,
-        "qmm_t_nax",
-        mode,
-        type_string,
-        group_size,
-        bits,
-        aligned_n,
-        batched,
-        bm,
-        bk,
-        bn,
-        wm,
-        wn,
-        global_scale.has_value());
+    if (use_staged) {
+      bool use_ksplit = env::nax_ksplit() && !env::qmv_batch_invariant();
+      metal::MTLFCList func_consts = {
+          {&use_ksplit, MTL::DataType::DataTypeBool, 203}};
+      std::string hash_name = kname + (use_ksplit ? "_ksplit_1" : "_ksplit_0");
+      kernel = get_qmm_nax_kernel_wrapped_fc(
+          d,
+          kname,
+          hash_name,
+          func_consts,
+          "qmm_t_nax",
+          mode,
+          type_string,
+          group_size,
+          bits,
+          aligned_n,
+          batched,
+          bm,
+          bk,
+          bn,
+          wm,
+          wn,
+          global_scale.has_value());
+    } else {
+      kernel = get_qmm_nax_kernel_wrapped(
+          d,
+          kname,
+          "qmm_t_nax",
+          mode,
+          type_string,
+          group_size,
+          bits,
+          aligned_n,
+          batched,
+          bm,
+          bk,
+          bn,
+          wm,
+          wn,
+          global_scale.has_value());
+    }
   } else {
     kernel = get_qmm_nax_kernel_wrapped(
         d,
@@ -1427,7 +1473,8 @@ void qmm_splitk_nax(
   int wn = 2;
   MTL::Size group_dims(32, wn, wm);
 
-  if (use_qmm_t_nax_staged(x, true, true, mode)) {
+  bool use_staged = use_qmm_t_nax_staged(x, true, true, mode);
+  if (use_staged) {
     bm = 64;
     wm = 4;
     wn = 1;
@@ -1484,20 +1531,44 @@ void qmm_splitk_nax(
       "_wn",
       wn,
       "_alN_true");
-  auto kernel = get_qmm_nax_kernel_wrapped(
-      d,
-      kname,
-      "qmm_t_nax_splitk",
-      mode,
-      type_string,
-      group_size,
-      bits,
-      true,
-      bm,
-      bk,
-      bn,
-      wm,
-      wn);
+  MTL::ComputePipelineState* kernel;
+  if (use_staged) {
+    bool use_ksplit = env::nax_ksplit() && !env::qmv_batch_invariant();
+    metal::MTLFCList func_consts = {
+        {&use_ksplit, MTL::DataType::DataTypeBool, 203}};
+    std::string hash_name = kname + (use_ksplit ? "_ksplit_1" : "_ksplit_0");
+    kernel = get_qmm_nax_kernel_wrapped_fc(
+        d,
+        kname,
+        hash_name,
+        func_consts,
+        "qmm_t_nax_splitk",
+        mode,
+        type_string,
+        group_size,
+        bits,
+        true,
+        bm,
+        bk,
+        bn,
+        wm,
+        wn);
+  } else {
+    kernel = get_qmm_nax_kernel_wrapped(
+        d,
+        kname,
+        "qmm_t_nax_splitk",
+        mode,
+        type_string,
+        group_size,
+        bits,
+        true,
+        bm,
+        bk,
+        bn,
+        wm,
+        wn);
+  }
   compute_encoder.set_compute_pipeline_state(kernel);
 
   int c = 0;

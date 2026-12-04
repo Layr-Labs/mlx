@@ -9,6 +9,7 @@ using namespace mlx::steel;
 constant bool align_M [[function_constant(200)]];
 constant bool align_N [[function_constant(201)]];
 constant bool align_K [[function_constant(202)]];
+constant bool use_ksplit [[function_constant(203)]];
 
 using namespace metal;
 
@@ -1342,9 +1343,11 @@ METAL_FUNC void qmm_t_nax_staged_impl(
       bits>;
   using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
 
-  // At most SM rows in all: split each BK step over the simdgroups instead.
+  // At most SM rows in all: split each BK step over the simdgroups instead
+  // unless disabled by the host (MLX_NAX_KSPLIT=0 or
+  // MLX_QMV_BATCH_INVARIANT=1).
   if constexpr ((BM / SM) * 16 == BK) {
-    if (M <= SM) {
+    if ((!is_function_constant_defined(use_ksplit) || use_ksplit) && M <= SM) {
       qmm_t_nax_staged_ksplit_impl<T, group_size, bits, U, BM, BK, BN, SM>(
           w, scales, biases, x, y, Ws, K, N, M, k_end, tid, simd_gid, simd_lid);
       return;

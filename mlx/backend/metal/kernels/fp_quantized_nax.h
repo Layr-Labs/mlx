@@ -244,6 +244,10 @@ struct FPQuantizedNAXBlockLoader {
       return;
     }
 
+    // sizeof(T) == 2 checks the 16-bit threadgroup tile storage width (Wtype,
+    // which is bfloat across fp_qmm_t_nax / fp_gather_qmm_t_nax /
+    // fp_gather_qmm_rhs_nax regardless of activation dtype, and activation T
+    // in fp_qmm_n_impl) so vec<T, 8> stores remain 16-byte aligned.
     if constexpr (
         bits == 4 && group_size == 16 && !has_global_scale && sizeof(T) == 2 &&
         n_reads_per_scale == 8) {
@@ -412,6 +416,9 @@ METAL_FUNC void fp_qmm_t_impl(
       const bool fast_nvfp4 = (K > 0) && ((K & 31) == 0) &&
           ((reinterpret_cast<uintptr_t>(wl) & 15) == 0) &&
           ((reinterpret_cast<uintptr_t>(scales) & 1) == 0);
+      // sizeof(Wtype) == 2 checks the 16-bit threadgroup weight-tile storage
+      // width (bfloat in fp_qmm_t_nax and fp_gather_qmm_t_nax for all
+      // activation dtypes) so vec<Wtype, 8> stores remain 16-byte aligned.
       if constexpr (
           kAlignedN.value && bits == 4 && group_size == 16 &&
           !has_global_scale && sizeof(Wtype) == 2 &&

@@ -717,6 +717,61 @@ def:
         do. The seed search ran in PR #46 (first commit).
       globs:
         - "python/tests/mlx_tests.py"
+    - title: "Sealed Metal pipelines (opt-in)"
+      description: |
+        MLX builds GPU code at run time: generated kernel sources, compile fusion, custom
+        kernels, and the lowering of each pipeline from AIR. All of it goes through the Metal
+        compiler service of the process. Sealed pipelines let a caller serve only GPU code
+        that was built offline and shipped. The mode is off by default.
+        `metal::set_sealed_pipelines(mode, archive_paths, kernel_pack_path)` (C:
+        `mlx_metal_set_sealed_pipelines`) sets it once, before the first GPU kernel; a later
+        call fails and changes nothing.
+
+        In `enforce` mode, each pipeline and each specialized function comes from a shipped
+        `MTLBinaryArchive` with the fail-on-miss options. Metal ignores those options when no
+        archive is given, so MLX treats an empty archive set as a miss. A generated kernel
+        source must be in the precompiled metallib (each `host_name` is in it) or in the
+        kernel pack, a file of metallibs keyed by the SHA-256 of the source and the math
+        mode. A miss throws an error that names the code and says "Runtime Metal compilation
+        is refused"; MLX builds nothing. `compile` runs the function unfused
+        (`gpu::can_build_kernels()` is false), also for a function that was compiled before.
+        `fast::metal_kernel` works only for sources in the kernel pack. MLX uses the non-NAX
+        kernels, because the offline translator (`metal-tt`, Metal toolchain 27.1) fails on
+        NAX kernels (Metal 4 cooperative tensors). In `report` mode a miss builds the code as
+        before and is counted, and `sealed_pipelines_report()` lists it.
+
+        `start_pipeline_recording()` / `stop_pipeline_recording()` record the pipelines
+        (library, function, specialized name, constant values) and the generated sources of a
+        workload as JSON. `scripts/sealed_pipelines.py build` turns recordings into the
+        kernel pack, a Metal pipelines script and one archive for each GPU architecture with
+        `metal-tt`. It gives `metal-tt` a copy of `mlx.metallib` with only the recorded
+        functions (`metal-objcopy --keep-symbol`), because an archive holds the AIR of the
+        libraries it is built from. An archive loads only on the macOS major it was built
+        for. `tests/standalone/sealed_pipelines_metal.cpp` runs one case in each ctest process:
+        record, build, enforce (no miss, the same values as the CPU, no compiler service in
+        `launchctl print`, unrecorded code fails closed), enforce with no archive, report, and
+        a late call. The build and enforce cases skip (77) when `metal-tt` is missing or
+        cannot build for the GPU.
+      globs:
+        - "mlx/backend/common/sealed_pipelines.h"
+        - "mlx/backend/metal/sealed_pipelines.h"
+        - "mlx/backend/metal/sealed_pipelines.cpp"
+        - "mlx/backend/metal/metal.h"
+        - "mlx/backend/metal/no_metal.cpp"
+        - "mlx/backend/metal/device.h"
+        - "mlx/backend/metal/device.cpp"
+        - "mlx/backend/metal/device_info.cpp"
+        - "mlx/backend/metal/CMakeLists.txt"
+        - "mlx/backend/gpu/device_info.h"
+        - "mlx/backend/cuda/device_info.cpp"
+        - "mlx/backend/no_gpu/device_info.cpp"
+        - "mlx/backend/cpu/compiled.cpp"
+        - "mlx/backend/no_cpu/compiled.cpp"
+        - "mlx/compile.cpp"
+        - "scripts/sealed_pipelines.py"
+        - "tests/standalone/sealed_pipelines_metal.cpp"
+        - "tests/CMakeLists.txt"
+        - ".github/workflows/fork-tests.yml"
     - title: "Fork tooling"
       description: |
         The fork deletes the upstream workflows that cannot run here: the PyPI release build,
@@ -735,7 +790,7 @@ def:
         wheel. The other job builds the C++ library and tests, and runs the C++ tests with the
         GPU and then with the CPU as the default device, and builds and runs the JACCL tests
         with simulated verbs (`tests/jaccl`). Then it runs the standalone allocation
-        cap tests with ctest, one process for each case. The Python tests run in shard jobs:
+        cap tests and the sealed pipeline tests with ctest, one process for each case. The Python tests run in shard jobs:
         one set with the GPU as the default device, and one set with the CPU.
         `.github/scripts/fork-tests/python-shards.json` gives the shards.
         `python_shards.py` fails a job when a test file is in no shard or in two shards, and

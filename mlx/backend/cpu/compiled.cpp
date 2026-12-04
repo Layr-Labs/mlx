@@ -14,6 +14,7 @@
 #include "mlx/backend/common/compiled.h"
 #include "mlx/backend/cpu/encoder.h"
 #include "mlx/backend/cpu/jit_compiler.h"
+#include "mlx/backend/gpu/device_info.h"
 #include "mlx/device.h"
 #include "mlx/graph_utils.h"
 #include "mlx/version.h"
@@ -54,7 +55,10 @@ static CompilerCache& cache() {
 // usable C++ compiler (MSVC or clang-cl on Windows).
 namespace detail {
 bool compile_available_for_device(const Device& device) {
-  return device == Device::gpu || JitCompiler::available();
+  if (device == Device::gpu) {
+    return gpu::can_build_kernels();
+  }
+  return JitCompiler::available();
 }
 
 } // namespace detail

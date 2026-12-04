@@ -16,6 +16,7 @@
 #include "mlx/backend/common/gemma4_expert_qmm.h"
 #include "mlx/backend/common/metal_kernel.h"
 #include "mlx/backend/metal/resident.h"
+#include "mlx/backend/metal/sealed_pipelines.h"
 #include "mlx/device.h"
 
 namespace mlx::core::metal {
@@ -366,6 +367,14 @@ class MLX_API Device {
     return residency_sets_;
   }
 
+  // Sealed pipelines (metal.h). The settings wait until the device exists;
+  // apply_sealed_pipelines() throws if the device already built GPU code.
+  static void set_pending_sealed_pipelines(
+      SealedPipelines mode,
+      const std::vector<std::string>& archive_paths,
+      const std::string& kernel_pack_path);
+  void apply_sealed_pipelines();
+
   bool gemma4_expert_qmm_requested() const {
     return gemma4_expert_qmm_requested_;
   }
@@ -430,6 +439,18 @@ class MLX_API Device {
       const std::string& name,
       const MTL::Function* mtl_function,
       const MTL::LinkedFunctions* linked_functions);
+  NS::SharedPtr<MTL::ComputePipelineState> get_sealed_kernel_(
+      const std::string& name,
+      const MTL::Function* mtl_function,
+      const MTL::LinkedFunctions* linked_functions);
+
+  // Library lookup for a generated source in sealed or recording mode.
+  NS::SharedPtr<MTL::Library> get_sealed_library_(
+      const std::string& name,
+      const CompileOptions& compile_options,
+      const std::function<std::string(void)>& builder,
+      std::string& label);
+  bool in_default_library_(const std::string& source);
 
   MTL::ComputePipelineState* get_kernel_(
       const std::string& base_name,
@@ -445,6 +466,11 @@ class MLX_API Device {
   std::shared_mutex library_mtx_;
   std::unordered_map<std::string, NS::SharedPtr<MTL::Library>> library_map_;
   NS::SharedPtr<MTL::Library> default_library_;
+  // Record labels of libraries: "mlx" or a generated source's key.
+  std::unordered_map<MTL::Library*, std::string> library_labels_;
+  std::unordered_set<std::string> default_functions_;
+  bool default_functions_loaded_{false};
+  std::atomic<bool> built_code_{false};
   bool gemma4_expert_qmm_requested_{false};
   bool gemma4_expert_qmm_trust_sorted_{false};
   bool gemma4_expert_qmm_aot_available_{false};

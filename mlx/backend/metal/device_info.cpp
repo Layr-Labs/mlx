@@ -12,6 +12,10 @@ bool is_available() {
   return metal::is_available();
 }
 
+bool can_build_kernels() {
+  return metal::sealed_pipelines() == metal::SealedPipelines::off;
+}
+
 int device_count() {
   try {
     metal::device(Device::gpu);

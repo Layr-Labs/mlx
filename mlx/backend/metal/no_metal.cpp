@@ -28,6 +28,30 @@ const std::string& get_metallib_path() {
       "[metal::get_metallib_path] Cannot get metallib path without metal backend");
 }
 
+void set_sealed_pipelines(
+    SealedPipelines mode,
+    const std::vector<std::string>&,
+    const std::string&) {
+  if (mode != SealedPipelines::off) {
+    throw std::runtime_error(
+        "[metal::set_sealed_pipelines] Cannot seal pipelines without metal backend");
+  }
+}
+
+SealedPipelines sealed_pipelines() {
+  return SealedPipelines::off;
+}
+
+SealedPipelinesReport sealed_pipelines_report() {
+  return {SealedPipelines::off, 0, 0, 0, 0, {}};
+}
+
+void start_pipeline_recording() {}
+
+std::string stop_pipeline_recording() {
+  return {};
+}
+
 } // namespace metal
 
 } // namespace mlx::core

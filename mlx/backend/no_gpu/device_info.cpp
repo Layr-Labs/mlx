@@ -8,6 +8,10 @@ bool is_available() {
   return false;
 }
 
+bool can_build_kernels() {
+  return true;
+}
+
 int device_count() {
   return 0;
 }

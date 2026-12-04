@@ -827,6 +827,8 @@ def:
         under PRoot (`.github/scripts/fedora-proot/`); the Fedora x86_64 job and
         the protected Pages publisher stay on GitHub-hosted runners.
         `FORKDIFF.md` describes the qualification and watchdog time bounds.
+        `AGENTS.md` adds the "Working in our MLX forks" section permitting agent-assisted
+        contributions in Layr-Labs forks (`56e12b00` on `main`).
         `darkbloom-watchdog.yml` remains unchanged;
         a rerun keeps these static labels. On a Darkbloom Sandbox that has
         no Darkbloom cache, `fork-build-cache` sets `CI_ACTIONS_CACHE=off` and every
@@ -880,6 +882,7 @@ def:
         - ".github/scripts/test-ci-resource-sampler.py"
         - ".github/scripts/test-runner-sizes.py"
         - "scripts/check_forkdiff.py"
+        - "AGENTS.md"
         - "FORKDIFF.md"
         - "docs/ci-codeql-native.md"
         - "README.md"

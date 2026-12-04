@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "doctest/doctest.h"
+#include "mlx/backend/metal/device.h"
 #include "mlx/mlx.h"
 #include "mlx/utils.h"
 
@@ -44,10 +45,21 @@ array offset_view(const array& src, int elem_offset) {
 
 TEST_CASE("NAX affine K-split split-K and direct staged routes") {
   const char* ksplit_env = std::getenv("MLX_NAX_KSPLIT");
-  bool expected_ksplit = ksplit_env == nullptr || std::atoi(ksplit_env) != 0;
+  bool expected_ksplit = ksplit_env != nullptr && std::atoi(ksplit_env) != 0;
   REQUIRE(env::nax_ksplit() == expected_ksplit);
 
-  const bool ksplit_disabled = !env::nax_ksplit() || env::qmv_batch_invariant();
+  const bool has_nax = metal::is_nax_available();
+  const auto& arch = metal::device(Device::gpu).get_architecture();
+  const bool ksplit_enabled = env::nax_ksplit() && !env::qmv_batch_invariant();
+  MESSAGE(
+      "GPU arch: ",
+      arch,
+      ", is_nax_available=",
+      has_nax,
+      ", MLX_NAX_KSPLIT=",
+      env::nax_ksplit(),
+      ", MLX_QMV_BATCH_INVARIANT=",
+      env::qmv_batch_invariant());
 
   // Route 1: split-K NAX staged (M in 8..16, N=2048, K=2048, biases present).
   // Route 2: direct qmm_nax staged (M in 13..16, N=K=4160 = 65*64 so
@@ -128,14 +140,27 @@ TEST_CASE("NAX affine K-split split-K and direct staged routes") {
                   Device::cpu)
                   .item<bool>());
 
-        // When K-split is disabled (MLX_NAX_KSPLIT=0 or
-        // MLX_QMV_BATCH_INVARIANT=1), the direct staged route (N=K=4160,
-        // M >= 13) uses the identical unsplit staged kernel for M <= 16 and
-        // M = 17, so prefix rows must match bitwise.
-        if (ksplit_disabled && shape.N == 4160 && m < max_m) {
+        if (m < max_m) {
           auto expected_rows =
               slice(out_max, {0, 0}, {m, shape.N}, Device::gpu);
-          CHECK(same_bytes(actual, expected_rows));
+          if (!ksplit_enabled) {
+            // When K-split is disabled (default MLX_NAX_KSPLIT=0 or
+            // MLX_QMV_BATCH_INVARIANT=1), the direct staged route (N=K=4160,
+            // M >= 13) uses the identical unsplit staged kernel for M <= 16
+            // and M = 17, so prefix rows must match bitwise. On NAX with
+            // !MLX_QMV_BATCH_INVARIANT, split-K (N=K=2048) also keeps the same
+            // split_k and unsplit staged loop across M=8..17.
+            if (shape.N == 4160 ||
+                (has_nax && !env::qmv_batch_invariant() && shape.N == 2048)) {
+              CHECK(same_bytes(actual, expected_rows));
+            }
+          } else if (has_nax) {
+            // On NAX hardware with MLX_NAX_KSPLIT=1 and batch invariance off,
+            // M <= 16 must dispatch qmm_t_nax_staged_ksplit_impl (4-way K-split
+            // reduction order), which differs bitwise from the M = 17 unsplit
+            // staged loop and proves the NAX K-split kernel actually ran.
+            CHECK_FALSE(same_bytes(actual, expected_rows));
+          }
         }
       }
     }
@@ -144,6 +169,11 @@ TEST_CASE("NAX affine K-split split-K and direct staged routes") {
 
 TEST_CASE(
     "NAX NVFP4 double-buffered GEMM, peeled QMV, gather MoE, and misaligned fallback") {
+  MESSAGE(
+      "GPU arch: ",
+      metal::device(Device::gpu).get_architecture(),
+      ", is_nax_available=",
+      metal::is_nax_available());
   for (auto dtype : {bfloat16, float16}) {
     CAPTURE(dtype);
     double tol = dtype == bfloat16 ? 1e-1 : 3e-2;

@@ -952,6 +952,15 @@ bool use_qmm_t_nax_staged(
       (x.dtype() == float16 || x.dtype() == bfloat16) && (x.offset() % 8 == 0);
 }
 
+// Enable 4-way simdgroup K-split in staged NAX affine qmm/qmm_splitk when
+// M <= 16. Suppressed whenever batch-invariant or prefill-row-invariant
+// reduction order is required (with Layr-Labs/mlx#71, pass
+// `allow_ksplit = (ref_rows <= 0)` from `qmm_splitk` -> `qmm` -> `qmm_nax`
+// when `split_k <= 1`).
+inline bool use_qmm_nax_ksplit(bool allow_ksplit = true) {
+  return allow_ksplit && env::nax_ksplit() && !env::qmv_batch_invariant();
+}
+
 void qmm_nax(
     const array& x,
     const array& w,
@@ -967,7 +976,8 @@ void qmm_nax(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    bool allow_ksplit = true) {
   int B = out.size() / M / N;
 
   int wm = 2;
@@ -1018,7 +1028,7 @@ void qmm_nax(
   MTL::ComputePipelineState* kernel;
   if (transpose) {
     if (use_staged) {
-      bool use_ksplit = env::nax_ksplit() && !env::qmv_batch_invariant();
+      bool use_ksplit = use_qmm_nax_ksplit(allow_ksplit);
       metal::MTLFCList func_consts = {
           {&use_ksplit, MTL::DataType::DataTypeBool, 203}};
       std::string hash_name = kname + (use_ksplit ? "_ksplit_1" : "_ksplit_0");
@@ -1235,7 +1245,8 @@ void qmm(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    bool allow_ksplit = true) {
   assert(
       (!global_scale || (transpose && !biases)) &&
       "qmm global scale requires transposed weights without biases");
@@ -1260,7 +1271,8 @@ void qmm(
         /* int K = */ K,
         /* metal::Device& d = */ d,
         /* const Stream& s = */ s,
-        /* const std::string& mode = */ mode);
+        /* const std::string& mode = */ mode,
+        /* bool allow_ksplit = */ allow_ksplit);
   }
 
   int B = out.size() / M / N;
@@ -1533,7 +1545,7 @@ void qmm_splitk_nax(
       "_alN_true");
   MTL::ComputePipelineState* kernel;
   if (use_staged) {
-    bool use_ksplit = env::nax_ksplit() && !env::qmv_batch_invariant();
+    bool use_ksplit = use_qmm_nax_ksplit();
     metal::MTLFCList func_consts = {
         {&use_ksplit, MTL::DataType::DataTypeBool, 203}};
     std::string hash_name = kname + (use_ksplit ? "_ksplit_1" : "_ksplit_0");

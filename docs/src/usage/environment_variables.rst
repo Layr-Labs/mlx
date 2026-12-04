@@ -162,10 +162,11 @@ Metal
    Enable K-split across all four simdgroups in the staged NAX affine
    quantized matmul kernel (``qmm_t_nax_staged_ksplit_impl``) when
    ``M <= 16`` (reachable at ``8 <= M <= 16`` on M5+ GPUs with neural
-   accelerators). The default is ``1``. Set it to ``0`` to keep the unsplit
-   staged loop and match the FP32 K-reduction summation order of ``M > 16``
-   rows. Setting ``MLX_QMV_BATCH_INVARIANT=1`` also disables K-split. MLX
-   reads this variable once in each process.
+   accelerators). The default is ``0`` (opt-in), because 4-way K-split
+   changes the FP32 K-reduction summation order relative to the unsplit
+   staged loop and to ``M > 16`` rows. Set it to ``1`` to opt in. Setting
+   ``MLX_QMV_BATCH_INVARIANT=1`` disables K-split even when ``MLX_NAX_KSPLIT=1``
+   is set. MLX reads this variable once in each process.
 
 Advanced tuning
 ---------------

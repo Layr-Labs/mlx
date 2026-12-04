@@ -204,6 +204,17 @@ jobs:
           ctest --test-dir build -R '^qmv_batch_invariant$' \
             --output-on-failure --no-tests=error
 
+      - name: Run the NAX quantized kernel tests with MLX_NAX_KSPLIT=1
+        # MLX reads the switch once in each process. The C++ test steps above
+        # run the case with the default (MLX_NAX_KSPLIT=0); this ctest entry
+        # runs it again with K-split enabled (tests/CMakeLists.txt).
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          LLVM_PROFILE_FILE: ${{ runner.temp }}/profiles/nax-ksplit-%p-%m.profraw
+        run: |
+          ctest --test-dir build -R '^nax_ksplit_enabled$' \
+            --output-on-failure --no-tests=error
+
       - name: Merge the coverage profiles
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

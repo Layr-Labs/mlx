@@ -208,6 +208,10 @@ bool is_available() {
   return true;
 }
 
+bool can_build_kernels() {
+  return true;
+}
+
 int device_count() {
   int count = 0;
   cudaGetDeviceCount(&count);

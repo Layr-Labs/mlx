@@ -1186,6 +1186,11 @@ ArrayFnWithExtra compile(
       return fun(inputs);
     }
 
+    // The backend can stop building kernels after compile() returned.
+    if (!compile_available_for_device(default_device())) {
+      return fun(inputs);
+    }
+
     // Find a cache entry with the correct inputs
     auto [entry, entries_ptr] =
         compile_cache_unsafe()->find(fun_id, inputs, shapeless, constants);

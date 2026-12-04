@@ -1,5 +1,7 @@
 // Copyright © 2023-2024 Apple Inc.
 
+#include <dispatch/dispatch.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -36,6 +38,19 @@ namespace mlx::core::metal {
 namespace {
 
 constexpr const char* default_mtllib_path = METAL_PATH;
+
+struct PendingSealedPipelines {
+  std::mutex mtx;
+  bool set{false};
+  SealedPipelines mode{SealedPipelines::off};
+  std::vector<std::string> archive_paths;
+  std::string kernel_pack_path;
+};
+
+PendingSealedPipelines& pending_sealed_pipelines() {
+  static auto* pending = new PendingSealedPipelines;
+  return *pending;
+}
 
 void set_compile_options(
     MTL::CompileOptions* mtl_options,
@@ -657,7 +672,10 @@ MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
 
 Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
   auto pool = new_scoped_memory_pool();
+  // Before the first pipeline, so that every pipeline is sealed.
+  apply_sealed_pipelines();
   default_library_ = NS::TransferPtr(load_default_library(device_.get()));
+  library_labels_[default_library_.get()] = std::string(kDefaultLibraryLabel);
 
   std::string expert_qmm_env = env::get_var("MLX_GATHER_QMM_EXPERT_SLICES", "");
   std::transform(
@@ -747,6 +765,46 @@ Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
 
 Device::~Device() = default;
 
+void Device::set_pending_sealed_pipelines(
+    SealedPipelines mode,
+    const std::vector<std::string>& archive_paths,
+    const std::string& kernel_pack_path) {
+  auto& pending = pending_sealed_pipelines();
+  std::lock_guard lock(pending.mtx);
+  pending.set = true;
+  pending.mode = mode;
+  pending.archive_paths = archive_paths;
+  pending.kernel_pack_path = kernel_pack_path;
+}
+
+void Device::apply_sealed_pipelines() {
+  auto& pending = pending_sealed_pipelines();
+  std::lock_guard plock(pending.mtx);
+  if (!pending.set) {
+    return;
+  }
+  auto& sealed = sealed_pipelines_state();
+  if (pending.mode == SealedPipelines::off &&
+      sealed.mode() == SealedPipelines::off) {
+    pending.set = false;
+    return;
+  }
+  std::unique_lock klock(kernel_mtx_);
+  std::unique_lock llock(library_mtx_);
+  if (built_code_.load()) {
+    pending.set = false;
+    throw std::runtime_error(
+        "[metal::set_sealed_pipelines] Set sealed pipelines before the first "
+        "GPU kernel.");
+  }
+  sealed.configure(
+      device_.get(),
+      pending.mode,
+      pending.archive_paths,
+      pending.kernel_pack_path);
+  pending.set = false;
+}
+
 MTL::Library* Device::get_library(
     const std::string& name,
     const std::string& path /* = "" */) {
@@ -764,12 +822,17 @@ MTL::Library* Device::get_library(
 
   auto new_lib = load_library(device_.get(), name, path.c_str());
   library_map_.insert({name, NS::TransferPtr(new_lib)});
+  library_labels_[new_lib] = "metallib:" + name;
   return new_lib;
 }
 
 NS::SharedPtr<MTL::Library> Device::build_library_(
     const std::string& source_string,
     const CompileOptions& compile_options) {
+  if (sealed_pipelines_state().mode() == SealedPipelines::enforce) {
+    throw std::runtime_error(sealed_miss_message("a Metal source library"));
+  }
+  built_code_ = true;
   auto pool = new_scoped_memory_pool();
 
   auto ns_code =
@@ -834,9 +897,32 @@ NS::SharedPtr<MTL::Function> Device::get_function_(
       NS::String::string(specialized_name.c_str(), NS::ASCIIStringEncoding));
   desc->setConstantValues(mtl_func_consts);
 
-  // Pull kernel from library
+  // Sealed: the specialized function must come from a binary archive.
+  auto& sealed = sealed_pipelines_state();
+  auto mode = sealed.mode();
+  if (mode != SealedPipelines::off) {
+    desc->setBinaryArchives(sealed.archives());
+    desc->setOptions(MTL::FunctionOptionFailOnBinaryArchiveMiss);
+  }
+
+  // Pull kernel from library. Metal ignores the miss option when no archive
+  // is given, so an empty archive set is a miss.
   NS::Error* error = nullptr;
-  auto mtl_function = NS::TransferPtr(mtl_lib->newFunction(desc, &error));
+  NS::SharedPtr<MTL::Function> mtl_function;
+  if (mode == SealedPipelines::off || sealed.archives()->count() > 0) {
+    mtl_function = NS::TransferPtr(mtl_lib->newFunction(desc, &error));
+  }
+  if (!mtl_function && mode != SealedPipelines::off) {
+    auto what = fmt::format("function {} ({})", specialized_name, name);
+    sealed.count_archive_miss(what);
+    if (mode == SealedPipelines::enforce) {
+      throw std::runtime_error(sealed_miss_message(what));
+    }
+    desc->setBinaryArchives(nullptr);
+    desc->setOptions(MTL::FunctionOptionNone);
+    error = nullptr;
+    mtl_function = NS::TransferPtr(mtl_lib->newFunction(desc, &error));
+  }
 
   // Throw error if unable to build metal function
   if (!mtl_function) {
@@ -876,10 +962,60 @@ NS::SharedPtr<MTL::ComputePipelineState> Device::get_kernel_(
   return kernel;
 }
 
+NS::SharedPtr<MTL::ComputePipelineState> Device::get_sealed_kernel_(
+    const std::string& name,
+    const MTL::Function* mtl_function,
+    const MTL::LinkedFunctions* linked_functions) {
+  if (!mtl_function) {
+    throw std::runtime_error(
+        fmt::format("[metal::Device] Unable to load kernel {}\n", name));
+  }
+  auto pool = new_scoped_memory_pool();
+  auto& sealed = sealed_pipelines_state();
+  auto desc = MTL::ComputePipelineDescriptor::alloc()->init()->autorelease();
+  desc->setComputeFunction(mtl_function);
+  if (linked_functions) {
+    desc->setLinkedFunctions(linked_functions);
+  }
+  desc->setBinaryArchives(sealed.archives());
+  // Metal ignores the miss option when no archive is given.
+  NS::Error* error = nullptr;
+  NS::SharedPtr<MTL::ComputePipelineState> kernel;
+  if (sealed.archives()->count() > 0) {
+    kernel = NS::TransferPtr(device_->newComputePipelineState(
+        desc, MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &error));
+  }
+  if (kernel) {
+    sealed.count_archive_hit();
+    return kernel;
+  }
+  auto what = fmt::format("pipeline {}", name);
+  sealed.count_archive_miss(what);
+  if (sealed.mode() == SealedPipelines::enforce) {
+    throw std::runtime_error(sealed_miss_message(what));
+  }
+  desc->setBinaryArchives(nullptr);
+  error = nullptr;
+  kernel = NS::TransferPtr(device_->newComputePipelineState(
+      desc, MTL::PipelineOptionNone, nullptr, &error));
+  if (!kernel) {
+    std::ostringstream msg;
+    msg << "[metal::Device] Unable to load kernel " << name << "\n";
+    if (error) {
+      msg << error->localizedDescription()->utf8String() << "\n";
+    }
+    throw std::runtime_error(msg.str());
+  }
+  return kernel;
+}
+
 NS::SharedPtr<MTL::ComputePipelineState> Device::get_kernel_(
     const std::string& name,
     const MTL::Function* mtl_function,
     const MTL::LinkedFunctions* linked_functions) {
+  if (sealed_pipelines_state().mode() != SealedPipelines::off) {
+    return get_sealed_kernel_(name, mtl_function, linked_functions);
+  }
   // Check inputs
   if (!linked_functions) {
     return get_kernel_(name, mtl_function);
@@ -932,15 +1068,95 @@ MTL::Library* Device::get_library(
     return it->second.get();
   }
 
-  auto mtl_lib = build_library_(builder(), compile_options);
+  auto& sealed = sealed_pipelines_state();
+  if (sealed.mode() == SealedPipelines::off && !sealed.recording()) {
+    auto mtl_lib = build_library_(builder(), compile_options);
+    library_map_.insert({name, mtl_lib});
+    return mtl_lib.get();
+  }
+  std::string label;
+  auto mtl_lib = get_sealed_library_(name, compile_options, builder, label);
+  library_labels_.emplace(mtl_lib.get(), std::move(label));
   library_map_.insert({name, mtl_lib});
   return mtl_lib.get();
+}
+
+bool Device::in_default_library_(const std::string& source) {
+  auto names = SealedPipelinesState::host_names(source);
+  if (names.empty()) {
+    return false;
+  }
+  if (!default_functions_loaded_) {
+    auto pool = new_scoped_memory_pool();
+    auto functions = default_library_->functionNames();
+    for (NS::UInteger i = 0; i < functions->count(); ++i) {
+      auto fn = static_cast<NS::String*>(functions->object(i));
+      default_functions_.insert(fn->utf8String());
+    }
+    default_functions_loaded_ = true;
+  }
+  return std::all_of(names.begin(), names.end(), [this](const auto& n) {
+    return default_functions_.count(n) > 0;
+  });
+}
+
+NS::SharedPtr<MTL::Library> Device::get_sealed_library_(
+    const std::string& name,
+    const CompileOptions& compile_options,
+    const std::function<std::string(void)>& builder,
+    std::string& label) {
+  auto& sealed = sealed_pipelines_state();
+  auto mode = sealed.mode();
+  auto source = builder();
+  auto key = SealedPipelinesState::source_key(source, compile_options);
+  bool in_default = in_default_library_(source);
+  NS::SharedPtr<MTL::Library> mtl_lib;
+  label = in_default ? std::string(kDefaultLibraryLabel) : key;
+  if (mode == SealedPipelines::off) {
+    mtl_lib = build_library_(source, compile_options);
+  } else if (auto bytes = sealed.pack_entry(key); !bytes.empty()) {
+    auto pool = new_scoped_memory_pool();
+    auto data = dispatch_data_create(
+        bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NS::Error* error = nullptr;
+    mtl_lib = NS::TransferPtr(device_->newLibrary(data, &error));
+    dispatch_release(data);
+    if (!mtl_lib) {
+      throw std::runtime_error(
+          fmt::format(
+              "[metal::Device] Cannot load kernel pack entry {} for {}: {}",
+              key,
+              name,
+              error ? error->localizedDescription()->utf8String()
+                    : "unknown error"));
+    }
+    label = key;
+    sealed.count_library_hit();
+  } else if (in_default) {
+    mtl_lib = default_library_;
+    sealed.count_library_hit();
+  } else {
+    auto what = fmt::format("generated library {} (source {})", name, key);
+    sealed.count_library_miss(what);
+    if (mode == SealedPipelines::enforce) {
+      throw std::runtime_error(sealed_miss_message(what));
+    }
+    mtl_lib = build_library_(source, compile_options);
+  }
+  if (label != kDefaultLibraryLabel) {
+    sealed.record_library(key, name, compile_options, source);
+  }
+  return mtl_lib;
 }
 
 void Device::clear_library(const std::string& name) {
   std::unique_lock wlock(library_mtx_);
   if (auto it = library_map_.find(name); it != library_map_.end()) {
-    library_kernels_.erase(it->second.get());
+    // A sealed lookup can map a name to the default library.
+    if (it->second.get() != default_library_.get()) {
+      library_kernels_.erase(it->second.get());
+      library_labels_.erase(it->second.get());
+    }
     library_map_.erase(it);
   }
 }
@@ -975,6 +1191,7 @@ MTL::ComputePipelineState* Device::get_kernel_(
   }
 
   auto pool = new_scoped_memory_pool();
+  built_code_ = true;
 
   // Pull kernel from library
   auto mtl_function = get_function_(base_name, hash_name, func_consts, mtl_lib);
@@ -986,6 +1203,20 @@ MTL::ComputePipelineState* Device::get_kernel_(
 
   // Add kernel to cache
   kernel_map_.insert({hash_name, kernel});
+
+  auto& sealed = sealed_pipelines_state();
+  if (sealed.recording()) {
+    std::string label = "unknown";
+    {
+      std::shared_lock lock(library_mtx_);
+      if (auto it = library_labels_.find(mtl_lib);
+          it != library_labels_.end()) {
+        label = it->second;
+      }
+    }
+    sealed.record_pipeline(
+        label, base_name, hash_name, func_consts, linked_functions.size());
+  }
 
   return kernel.get();
 }
@@ -1085,7 +1316,9 @@ bool is_nax_available() {
     return can_use_nax;
   };
   static bool is_nax_available_ = _check_nax();
-  return is_nax_available_;
+  // Sealed pipelines use the non-NAX kernels. The offline translator
+  // (metal-tt) cannot build NAX kernels into a binary archive.
+  return is_nax_available_ && sealed_pipelines() == SealedPipelines::off;
 #endif
 }
 

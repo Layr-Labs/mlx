@@ -8,8 +8,9 @@ name: Fork Tests
 #   build-cpp      builds the C++ library and tests, and runs the C++ tests
 #                  with the GPU and then with the CPU as the default device,
 #                  and the JACCL tests with simulated verbs (tests/jaccl).
-#                  Then it runs the standalone allocation cap tests, one
-#                  process for each case, and the bounded Metal fence chains.
+#                  Then it runs the standalone allocation cap tests and the
+#                  sealed pipeline tests, one process for each case, and the
+#                  bounded Metal fence chains.
 #   python-gpu     runs the Python tests with the GPU as the default device.
 #   python-cpu     runs the Python tests with the CPU as the default device.
 #   metal-build-and-test
@@ -180,6 +181,20 @@ jobs:
           LLVM_PROFILE_FILE: ${{ runner.temp }}/profiles/cap-%p-%m.profraw
         run: |
           ctest --test-dir build -R '^process_allocation_cap' -V \
+            --no-tests=error
+
+      - name: Run the sealed Metal pipeline tests
+        # The sealed pipeline mode is set once in each process, before the
+        # first GPU kernel. ctest runs each case in a fresh process: record,
+        # build the archive with metal-tt, enforce, and three cases without
+        # an archive (tests/CMakeLists.txt). The build and enforce cases skip
+        # when the runner has no metal-tt or metal-tt cannot build for its
+        # GPU; -V prints why.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          LLVM_PROFILE_FILE: ${{ runner.temp }}/profiles/sealed-%p-%m.profraw
+        run: |
+          ctest --test-dir build -R '^sealed_pipelines_metal\.' -V \
             --no-tests=error
 
       - name: Run the bounded Metal fence chains

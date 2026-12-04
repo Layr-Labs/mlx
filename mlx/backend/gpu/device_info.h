@@ -13,6 +13,12 @@ namespace mlx::core::gpu {
 MLX_API bool is_available();
 
 /**
+ * Whether the GPU backend can build kernels at run time. When it cannot
+ * (Metal sealed pipelines), `compile` runs functions unfused.
+ */
+MLX_API bool can_build_kernels();
+
+/**
  * Get the number of available GPU devices.
  */
 MLX_API int device_count();

@@ -1,5 +1,6 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include "mlx/backend/gpu/device_info.h"
 #include "mlx/compile_impl.h"
 #include "mlx/primitives.h"
 
@@ -10,7 +11,7 @@ namespace mlx::core {
 // device.
 namespace detail {
 bool compile_available_for_device(const Device& device) {
-  return device == Device::gpu;
+  return device == Device::gpu && gpu::can_build_kernels();
 }
 
 } // namespace detail

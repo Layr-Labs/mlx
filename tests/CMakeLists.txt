@@ -118,4 +118,40 @@ if(MLX_BUILD_METAL)
                            PROPERTIES SKIP_RETURN_CODE 77)
     endif()
   endforeach()
+
+  # Sealed pipelines must be set before the first GPU kernel, so each case runs
+  # in its own process. record, build and enforce run in this order.
+  add_executable(
+    sealed_pipelines_metal
+    ${PROJECT_SOURCE_DIR}/tests/standalone/sealed_pipelines_metal.cpp)
+  target_link_libraries(sealed_pipelines_metal PRIVATE mlx)
+  target_compile_definitions(
+    sealed_pipelines_metal
+    PRIVATE
+      MLX_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+      MLX_TEST_METALLIB="${CMAKE_BINARY_DIR}/mlx/backend/metal/kernels/mlx.metallib"
+  )
+  set(SEALED_DIR ${CMAKE_CURRENT_BINARY_DIR}/sealed_pipelines)
+  add_test(NAME sealed_pipelines_metal.record COMMAND sealed_pipelines_metal
+                                                      record ${SEALED_DIR}.json)
+  add_test(NAME sealed_pipelines_metal.build
+           COMMAND sealed_pipelines_metal build ${SEALED_DIR}.json
+                   ${SEALED_DIR})
+  add_test(NAME sealed_pipelines_metal.enforce COMMAND sealed_pipelines_metal
+                                                       enforce ${SEALED_DIR})
+  set_tests_properties(sealed_pipelines_metal.record
+                       PROPERTIES FIXTURES_SETUP sealed_recording)
+  set_tests_properties(
+    sealed_pipelines_metal.build PROPERTIES FIXTURES_REQUIRED sealed_recording
+                                            FIXTURES_SETUP sealed_build)
+  set_tests_properties(sealed_pipelines_metal.enforce
+                       PROPERTIES FIXTURES_REQUIRED sealed_build)
+  foreach(case IN ITEMS enforce-empty report late)
+    add_test(NAME sealed_pipelines_metal.${case} COMMAND sealed_pipelines_metal
+                                                         ${case})
+  endforeach()
+  foreach(case IN ITEMS record build enforce enforce-empty report late)
+    set_tests_properties(sealed_pipelines_metal.${case}
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endforeach()
 endif()

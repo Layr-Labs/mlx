@@ -90,6 +90,23 @@ target_link_options(tests PRIVATE ${SANITIZER_LINK_FLAGS})
 doctest_discover_tests(tests)
 add_test(NAME tests COMMAND tests)
 
+# The default library loads once in each process, so each case of the
+# set_metallib_data test runs in a fresh process.
+if(MLX_BUILD_METAL)
+  add_executable(metallib_data_metal
+                 ${PROJECT_SOURCE_DIR}/tests/standalone/metallib_data_metal.cpp)
+  target_link_libraries(metallib_data_metal PRIVATE mlx)
+  target_compile_definitions(
+    metallib_data_metal
+    PRIVATE
+      MLX_TEST_METALLIB="${CMAKE_BINARY_DIR}/mlx/backend/metal/kernels/mlx.metallib"
+  )
+  foreach(case bytes refused late twice empty c-abi)
+    add_test(NAME metallib_data_metal.${case} COMMAND metallib_data_metal
+                                                      ${case})
+  endforeach()
+endif()
+
 # The standalone tests of the process allocation cap. The cap is install-once in
 # each process, so these tests are not in the tests binary. Each ctest entry
 # runs in a fresh process, and the Metal test runs one case in each process.

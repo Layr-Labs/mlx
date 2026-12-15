@@ -178,6 +178,16 @@ jobs:
           ctest --test-dir build -R '^metal_fence_chain_' --output-on-failure \
             --no-tests=error
 
+      - name: Run the metallib data tests
+        # MLX loads the default library once in each process. ctest runs each
+        # case of metallib_data_metal in a fresh process (tests/CMakeLists.txt).
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          LLVM_PROFILE_FILE: ${{ runner.temp }}/profiles/metallib-%p-%m.profraw
+        run: |
+          ctest --test-dir build -R '^metallib_data_metal\.' -V \
+            --no-tests=error
+
       - name: Run the quantized matmul rows with MLX_QMV_BATCH_INVARIANT=1
         # MLX reads the switch once in each process. The C++ test steps above
         # run the case with the switch off; this ctest entry runs it again
@@ -188,16 +198,6 @@ jobs:
         run: |
           ctest --test-dir build -R '^qmv_batch_invariant$' \
             --output-on-failure --no-tests=error
-
-      - name: Run the metallib data tests
-        # MLX loads the default library once in each process. ctest runs each
-        # case of metallib_data_metal in a fresh process (tests/CMakeLists.txt).
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        env:
-          LLVM_PROFILE_FILE: ${{ runner.temp }}/profiles/metallib-%p-%m.profraw
-        run: |
-          ctest --test-dir build -R '^metallib_data_metal\.' -V \
-            --no-tests=error
 
       - name: Merge the coverage profiles
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

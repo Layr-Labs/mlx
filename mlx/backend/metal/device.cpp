@@ -16,6 +16,7 @@
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/event.h"
 #include "mlx/backend/metal/metal.h"
+#include "mlx/backend/metal/metallib_data.h"
 #include "mlx/backend/metal/utils.h"
 #include "mlx/utils.h"
 
@@ -195,7 +196,57 @@ std::pair<MTL::Library*, NS::Error*> load_swiftpm_library(
   return {nullptr, nullptr};
 }
 
+// The caller's bytes for the default library (set_metallib_data).
+struct MetallibData {
+  std::mutex mtx;
+  // Holds the caller's bytes until Metal created a library from them.
+  dispatch_data_t bytes{nullptr};
+  // Set at the first load of the default library, from any source.
+  bool load_started{false};
+  bool loaded_from_bytes{false};
+};
+
+MetallibData& metallib_data() {
+  static auto* data = new MetallibData;
+  return *data;
+}
+
+// The default library from the caller's bytes, or null when there are none.
+// Throws when Metal refuses them: MLX then loads no file.
+MTL::Library* load_library_from_data(MTL::Device* device) {
+  auto& state = metallib_data();
+  std::lock_guard lock(state.mtx);
+  state.load_started = true;
+  if (state.loaded_from_bytes) {
+    throw std::runtime_error(
+        "[metal::Device] The default library was already created from "
+        "memory. MLX does not load it again.");
+  }
+  if (state.bytes == nullptr) {
+    return nullptr;
+  }
+  NS::Error* error = nullptr;
+  auto lib = device->newLibrary(state.bytes, &error);
+  if (!lib) {
+    throw std::runtime_error(
+        fmt::format(
+            "Can not load metallib from memory: {}.",
+            error ? error->localizedDescription()->utf8String()
+                  : "unknown error"));
+  }
+  // Metal keeps its own reference while it needs the bytes.
+  dispatch_release(state.bytes);
+  state.bytes = nullptr;
+  state.loaded_from_bytes = true;
+  return lib;
+}
+
 MTL::Library* load_default_library(MTL::Device* device) {
+  // The caller's bytes have priority over every file
+  if (auto lib = load_library_from_data(device)) {
+    return lib;
+  }
+
   // Check override path before automatic lookup
   if (!get_metallib_path().empty()) {
     auto [lib, error] =
@@ -324,6 +375,39 @@ MTL::Library* load_library(
 }
 
 } // namespace
+
+void set_metallib_data(
+    const void* data,
+    size_t size,
+    void (*release)(void* context),
+    void* context) {
+  auto release_now = [&]() {
+    if (release != nullptr) {
+      release(context);
+    }
+  };
+  if (data == nullptr || size == 0) {
+    release_now();
+    throw std::invalid_argument(
+        "[metal::set_metallib_data] The metallib bytes are empty.");
+  }
+  auto& state = metallib_data();
+  std::lock_guard lock(state.mtx);
+  if (state.load_started || state.bytes != nullptr) {
+    release_now();
+    throw std::runtime_error(
+        "[metal::set_metallib_data] Call it once, before the first GPU "
+        "operation.");
+  }
+  // No copy: the destructor runs when the last reference, ours or Metal's,
+  // is released.
+  state.bytes = dispatch_data_create(
+      data, size, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (release != nullptr) {
+          release(context);
+        }
+      });
+}
 
 CommandEncoder::CommandEncoder(
     Device& d,
@@ -1177,3 +1261,21 @@ extern "C" void mlx_metal_gemma4_expert_qmm_diagnostics_snapshot_and_disarm(
   gemma4_expert_qmm_diagnostics_snapshot(diagnostics, true);
 }
 #endif
+
+extern "C" int mlx_metal_set_metallib_data(
+    const void* data,
+    size_t size,
+    void (*release)(void* context),
+    void* context,
+    char* error,
+    size_t error_size) {
+  try {
+    mlx::core::metal::set_metallib_data(data, size, release, context);
+    return 0;
+  } catch (const std::exception& e) {
+    if (error != nullptr && error_size > 0) {
+      snprintf(error, error_size, "%s", e.what());
+    }
+    return -1;
+  }
+}

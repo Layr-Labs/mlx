@@ -15,13 +15,15 @@ template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS>
     uint gid [[threadgroup_position_in_grid]],
     uint _lid [[thread_position_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint lsize [[threads_per_threadgroup]]) {
   int lid = _lid;
 
   constexpr int SIMD_SIZE = 32;
 
-  threadgroup AccT local_max[SIMD_SIZE];
-  threadgroup AccT local_normalizer[SIMD_SIZE];
+  alignas(16) threadgroup AccT local_max[SIMD_SIZE];
+  alignas(16) threadgroup AccT local_normalizer[SIMD_SIZE];
 
   AccT ld[N_READS];
 
@@ -95,6 +97,7 @@ template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS>
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize, local_max, local_normalizer);
 }
 
 template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS>
@@ -106,13 +109,14 @@ template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS>
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   in += gid * size_t(axis_size);
 
   constexpr int SIMD_SIZE = 32;
 
-  threadgroup AccT local_max[SIMD_SIZE];
-  threadgroup AccT local_normalizer[SIMD_SIZE];
+  alignas(16) threadgroup AccT local_max[SIMD_SIZE];
+  alignas(16) threadgroup AccT local_normalizer[SIMD_SIZE];
 
   // Get the max and the normalizer in one go
   AccT prevmax;
@@ -187,4 +191,5 @@ template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS>
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize, local_max, local_normalizer);
 }

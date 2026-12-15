@@ -26,7 +26,9 @@ implicit_gemm_conv_2d_general(
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   (void)lid;
 
   constexpr bool transpose_a = false;
@@ -64,13 +66,14 @@ implicit_gemm_conv_2d_general(
       shape_a_cols,
       shape_b_cols>;
 
-  threadgroup T As[tgp_mem_size_a];
-  threadgroup T Bs[tgp_mem_size_b];
+  alignas(16) threadgroup T As[tgp_mem_size_a];
+  alignas(16) threadgroup T Bs[tgp_mem_size_b];
 
   const int tid_y = ((tid.y) << gemm_params->swizzle_log) +
       ((tid.x) & ((1 << gemm_params->swizzle_log) - 1));
   const int tid_x = (tid.x) >> gemm_params->swizzle_log;
 
+  // The whole threadgroup returns here, before it uses threadgroup memory.
   if (gemm_params->tiles_n <= tid_x || gemm_params->tiles_m <= tid_y) {
     return;
   }
@@ -183,43 +186,43 @@ implicit_gemm_conv_2d_general(
     int offset_n = c_col + mma_op.sn;
     C += offset_n;
 
-    if (offset_n >= gemm_params->N)
-      return;
+    if (offset_n < gemm_params->N) {
+      int diff = gemm_params->N - offset_n;
 
-    int diff = gemm_params->N - offset_n;
+      STEEL_PRAGMA_UNROLL
+      for (int i = 0; i < mma_t::TM; i++) {
+        int cm = offset_m + i * mma_t::TM_stride;
 
-    STEEL_PRAGMA_UNROLL
-    for (int i = 0; i < mma_t::TM; i++) {
-      int cm = offset_m + i * mma_t::TM_stride;
+        int n = cm / jump_params->adj_out_hw;
+        int hw = cm % jump_params->adj_out_hw;
+        int oh =
+            (hw / jump_params->adj_out_w) * jump_params->f_out_jump_h + base_oh;
+        int ow =
+            (hw % jump_params->adj_out_w) * jump_params->f_out_jump_w + base_ow;
 
-      int n = cm / jump_params->adj_out_hw;
-      int hw = cm % jump_params->adj_out_hw;
-      int oh =
-          (hw / jump_params->adj_out_w) * jump_params->f_out_jump_h + base_oh;
-      int ow =
-          (hw % jump_params->adj_out_w) * jump_params->f_out_jump_w + base_ow;
+        if (n < params->N && oh < params->oS[0] && ow < params->oS[1]) {
+          size_t offset_cm = static_cast<size_t>(n) * params->out_strides[0] +
+              oh * params->out_strides[1] + ow * params->out_strides[2];
 
-      if (n < params->N && oh < params->oS[0] && ow < params->oS[1]) {
-        size_t offset_cm = static_cast<size_t>(n) * params->out_strides[0] +
-            oh * params->out_strides[1] + ow * params->out_strides[2];
-
-        STEEL_PRAGMA_UNROLL
-        for (int j = 0; j < mma_t::TN; j++) {
-          // Get accumulated result and associated offset in C
-          thread const auto& accum = mma_op.Ctile.frag_at(i, j);
-          size_t offset = offset_cm + (j * mma_t::TN_stride);
-
-          constexpr short kelems = decltype(mma_op.Ctile)::kElemsPerFrag;
-
-          // Apply epilogue and output C
           STEEL_PRAGMA_UNROLL
-          for (short k = 0; k < kelems; k++) {
-            if ((j * mma_t::TN_stride + k) < diff) {
-              C[offset + k] = Epilogue::apply(accum[k]);
+          for (int j = 0; j < mma_t::TN; j++) {
+            // Get accumulated result and associated offset in C
+            thread const auto& accum = mma_op.Ctile.frag_at(i, j);
+            size_t offset = offset_cm + (j * mma_t::TN_stride);
+
+            constexpr short kelems = decltype(mma_op.Ctile)::kElemsPerFrag;
+
+            // Apply epilogue and output C
+            STEEL_PRAGMA_UNROLL
+            for (short k = 0; k < kelems; k++) {
+              if ((j * mma_t::TN_stride + k) < diff) {
+                C[offset + k] = Epilogue::apply(accum[k]);
+              }
             }
           }
         }
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, As, Bs);
 }

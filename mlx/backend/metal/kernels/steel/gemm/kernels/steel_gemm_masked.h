@@ -64,7 +64,9 @@ block_masked_gemm(
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   // Appease the compiler
   (void)lid;
 
@@ -100,6 +102,7 @@ block_masked_gemm(
       ((tid.x) & ((1 << params->swizzle_log) - 1));
   const int tid_x = (tid.x) >> params->swizzle_log;
 
+  // The whole threadgroup returns here, before it uses threadgroup memory.
   if (params->tiles_n <= tid_x || params->tiles_m <= tid_y) {
     return;
   }
@@ -196,7 +199,8 @@ block_masked_gemm(
       out_mask_op.scale = float(mask_out);
     }
 
-    // Write zeros and return
+    // Write zeros. The whole threadgroup returns here, before it uses
+    // threadgroup memory.
     if (!mask_out) {
       constexpr short tgp_size = WM * WN * 32;
       constexpr short vec_size = 4;
@@ -240,8 +244,8 @@ block_masked_gemm(
   // Prepare threadgroup mma operation
   thread typename gemm_kernel::mma_t mma_op(simd_group_id, simd_lane_id);
 
-  threadgroup T As[gemm_kernel::tgp_mem_size_a];
-  threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
+  alignas(16) threadgroup T As[gemm_kernel::tgp_mem_size_a];
+  alignas(16) threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
 
   // Prepare threadgroup loading operations
   thread typename gemm_kernel::loader_a_t loader_a(
@@ -353,7 +357,6 @@ block_masked_gemm(
 
     // Store results to device memory
     mma_op.store_result(D, params->ldd);
-    return;
 
   }
   ///////////////////////////////////////////////////////////////////////////////
@@ -421,6 +424,7 @@ block_masked_gemm(
       mma_op.store_result_safe(D, params->ldd, short2(tgp_bn, tgp_bm));
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, As, Bs);
 }
 
 template <
@@ -450,7 +454,9 @@ block_masked_gemm(
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   // Appease the compiler
   (void)lid;
 
@@ -471,6 +477,7 @@ block_masked_gemm(
       ((tid.x) & ((1 << params->swizzle_log) - 1));
   const int tid_x = (tid.x) >> params->swizzle_log;
 
+  // The whole threadgroup returns here, before it uses threadgroup memory.
   if (params->tiles_n <= tid_x || params->tiles_m <= tid_y) {
     return;
   }
@@ -535,7 +542,8 @@ block_masked_gemm(
 
   bool mask_out = out_mask[tid_y * mask_strides[1] + tid_x * mask_strides[0]];
 
-  // Write zeros and return
+  // Write zeros. The whole threadgroup returns here, before it uses
+  // threadgroup memory.
   if (!mask_out) {
     constexpr short tgp_size = WM * WN * 32;
     constexpr short vec_size = 4;
@@ -580,8 +588,8 @@ block_masked_gemm(
 
   int gemm_k_iterations = params->gemm_k_iterations_aligned;
 
-  threadgroup T As[gemm_kernel::tgp_mem_size_a];
-  threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
+  alignas(16) threadgroup T As[gemm_kernel::tgp_mem_size_a];
+  alignas(16) threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
 
   // Prepare threadgroup loading operations
   thread typename gemm_kernel::loader_a_t loader_a(
@@ -640,7 +648,6 @@ block_masked_gemm(
 
     // Store results to device memory
     mma_op.store_result(D, params->ldd);
-    return;
 
   }
   ///////////////////////////////////////////////////////////////////////////////
@@ -716,4 +723,5 @@ block_masked_gemm(
       mma_op.store_result_safe(D, params->ldd, short2(tgp_bn, tgp_bm));
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, As, Bs);
 }

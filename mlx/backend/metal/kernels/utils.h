@@ -471,6 +471,51 @@ struct ConditionalType<true, T, U> {
 };
 
 ///////////////////////////////////////////////////////////////////////////////
+// Threadgroup memory clearing
+///////////////////////////////////////////////////////////////////////////////
+
+// Zeroes all bytes of a threadgroup array, padding included. The array must be
+// declared alignas(16). Volatile stores keep the compiler from removing the
+// stores, which no thread reads.
+template <typename T, int N>
+METAL_FUNC void clear_threadgroup_array(
+    threadgroup T (&array)[N],
+    const uint thread_index,
+    const uint thread_count) {
+  constexpr uint n_bytes = sizeof(array);
+  constexpr uint n_vectors = n_bytes / 16;
+  constexpr uint n_tail_bytes = n_bytes % 16;
+  auto vectors = reinterpret_cast<volatile threadgroup uint4*>(&array);
+  for (uint i = thread_index; i < n_vectors; i += thread_count) {
+    vectors[i] = uint4(0);
+  }
+  if (n_tail_bytes != 0) {
+    auto tail =
+        reinterpret_cast<volatile threadgroup uchar*>(&array) + n_vectors * 16;
+    for (uint i = thread_index; i < n_tail_bytes; i += thread_count) {
+      tail[i] = 0;
+    }
+  }
+}
+
+// Clears threadgroup arrays before the threadgroup exits, so that no data
+// stays in threadgroup memory after the kernel. Call it once, after the last
+// use of the arrays, from control flow that all threads of the threadgroup
+// reach. thread_index is thread_index_in_threadgroup and thread_count is the
+// number of threads in the threadgroup.
+template <typename... Arrays>
+METAL_FUNC void clear_threadgroup_memory(
+    const uint thread_index,
+    const uint thread_count,
+    threadgroup Arrays&... arrays) {
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int cleared[] = {
+      0, (clear_threadgroup_array(arrays, thread_index, thread_count), 0)...};
+  (void)cleared;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // Type casting utils
 ///////////////////////////////////////////////////////////////////////////////
 

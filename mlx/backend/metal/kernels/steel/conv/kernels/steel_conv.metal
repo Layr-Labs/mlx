@@ -33,7 +33,9 @@
       uint3 tid [[threadgroup_position_in_grid]],                              \
       uint3 lid [[thread_position_in_threadgroup]],                            \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                        \
-      uint simd_lid [[thread_index_in_simdgroup]]);
+      uint simd_lid [[thread_index_in_simdgroup]],                             \
+      uint lidx [[thread_index_in_threadgroup]],                               \
+      uint3 lsize [[threads_per_threadgroup]]);
 
 #define instantiate_implicit_2d_filter(name, itype, bm, bn, bk, wm, wn)           \
     instantiate_implicit_conv_2d(name, itype, bm, bn, bk, wm, wn, l, 0, s, true)  \

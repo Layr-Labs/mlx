@@ -39,7 +39,9 @@ template <typename T, int D, int V = D>
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   constexpr int BN = 32;
   constexpr int BD = 32;
   constexpr int qk_per_thread = D / BD;
@@ -53,9 +55,9 @@ template <typename T, int D, int V = D>
   thread U k[qk_per_thread];
   thread U o[v_per_thread];
 
-  threadgroup U outputs[BN * BD];
-  threadgroup U max_scores[BN];
-  threadgroup U sum_exp_scores[BN];
+  alignas(16) threadgroup U outputs[BN * BD];
+  alignas(16) threadgroup U max_scores[BN];
+  alignas(16) threadgroup U sum_exp_scores[BN];
 
   // Adjust positions
   const int q_batch_head_idx = tid.x;
@@ -175,6 +177,8 @@ template <typename T, int D, int V = D>
       out[i] = static_cast<T>(o[i]);
     }
   }
+  clear_threadgroup_memory(
+      lidx, lsize.x * lsize.y * lsize.z, outputs, max_scores, sum_exp_scores);
 }
 
 template <typename T, int D, int V = D, int TK = 4>
@@ -405,7 +409,9 @@ template <typename T, int D, int V, int G, int HPT>
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint3 tidtg [[thread_position_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   constexpr int BD = 32;
   constexpr int qk_per_thread = D / BD;
   constexpr int v_per_thread = V / BD;
@@ -485,9 +491,9 @@ template <typename T, int D, int V, int G, int HPT>
     }
   }
 
-  threadgroup U o_sh[G * HPT * V];
-  threadgroup U se_sh[G * HPT];
-  threadgroup U mx_sh[G * HPT];
+  alignas(16) threadgroup U o_sh[G * HPT * V];
+  alignas(16) threadgroup U se_sh[G * HPT];
+  alignas(16) threadgroup U mx_sh[G * HPT];
   for (int j = 0; j < HPT; j++) {
     int slot = (h0 + j) * HPT + cchunk;
     U inv = sum_exp_score[j] > 0 ? 1 / sum_exp_score[j] : 0;
@@ -525,6 +531,8 @@ template <typename T, int D, int V, int G, int HPT>
     sums[o_offset * blocks + block_idx] = denom;
     maxs[o_offset * blocks + block_idx] = gmax;
   }
+  clear_threadgroup_memory(
+      lidx, lsize.x * lsize.y * lsize.z, o_sh, se_sh, mx_sh);
 }
 
 template <typename T, int D>
@@ -537,7 +545,9 @@ template <typename T, int D>
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   constexpr int BN = 32;
   constexpr int BD = 32;
   constexpr int elem_per_thread = D / BD;
@@ -545,7 +555,7 @@ template <typename T, int D>
   typedef float U;
 
   thread U o[elem_per_thread] = {0};
-  threadgroup U outputs[BN * BD];
+  alignas(16) threadgroup U outputs[BN * BD];
 
   // Adjust positions
   const int head_idx = tid.x;
@@ -601,4 +611,5 @@ template <typename T, int D>
       out[i] = static_cast<T>(o[i]);
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, outputs);
 }

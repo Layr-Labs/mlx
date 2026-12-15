@@ -20,11 +20,13 @@ template <typename T, int N_READS = RMS_N_READS>
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint lsize [[threads_per_threadgroup]]) {
   constexpr int SIMD_SIZE = 32;
 
-  threadgroup float local_inv_mean[1];
-  threadgroup float local_sums[SIMD_SIZE];
+  alignas(16) threadgroup float local_inv_mean[1];
+  alignas(16) threadgroup float local_sums[SIMD_SIZE];
 
   float acc = 0;
   float thread_x[N_READS];
@@ -78,6 +80,7 @@ template <typename T, int N_READS = RMS_N_READS>
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize, local_inv_mean, local_sums);
 }
 
 template <typename T, int N_READS = RMS_N_READS>
@@ -92,10 +95,11 @@ template <typename T, int N_READS = RMS_N_READS>
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   constexpr int SIMD_SIZE = 32;
-  threadgroup float local_inv_mean[1];
-  threadgroup float local_sums[SIMD_SIZE];
+  alignas(16) threadgroup float local_inv_mean[1];
+  alignas(16) threadgroup float local_sums[SIMD_SIZE];
 
   float acc = 0;
   x += gid * size_t(axis_size) + lid * N_READS;
@@ -154,6 +158,7 @@ template <typename T, int N_READS = RMS_N_READS>
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize, local_inv_mean, local_sums);
 }
 
 template <typename T, int N_READS = RMS_N_READS>
@@ -171,7 +176,9 @@ template <typename T, int N_READS = RMS_N_READS>
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint lsize [[threads_per_threadgroup]]) {
   w += w_stride * lid * N_READS;
   float thread_w[N_READS];
   if (lid * N_READS + N_READS <= axis_size) {
@@ -195,10 +202,10 @@ template <typename T, int N_READS = RMS_N_READS>
 
   // Allocate shared memory to implement the reduction
   constexpr int SIMD_SIZE = 32;
-  threadgroup float local_sumx2[SIMD_SIZE];
-  threadgroup float local_sumgwx[SIMD_SIZE];
-  threadgroup float local_normalizer[1];
-  threadgroup float local_meangwx[1];
+  alignas(16) threadgroup float local_sumx2[SIMD_SIZE];
+  alignas(16) threadgroup float local_sumgwx[SIMD_SIZE];
+  alignas(16) threadgroup float local_normalizer[1];
+  alignas(16) threadgroup float local_meangwx[1];
 
   uint row_end = gid * rows_per_group + rows_per_group;
   if (row_end > n_rows) {
@@ -297,6 +304,8 @@ template <typename T, int N_READS = RMS_N_READS>
       }
     }
   }
+  clear_threadgroup_memory(
+      lidx, lsize, local_sumx2, local_sumgwx, local_normalizer, local_meangwx);
 }
 
 template <typename T, int N_READS = RMS_N_READS>
@@ -313,7 +322,8 @@ template <typename T, int N_READS = RMS_N_READS>
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   // Advance the input pointers
   x += gid * size_t(axis_size) + lid * N_READS;
   g += gid * size_t(axis_size) + lid * N_READS;
@@ -325,10 +335,10 @@ template <typename T, int N_READS = RMS_N_READS>
 
   // Allocate shared memory to implement the reduction
   constexpr int SIMD_SIZE = 32;
-  threadgroup float local_sumx2[SIMD_SIZE];
-  threadgroup float local_sumgwx[SIMD_SIZE];
-  threadgroup float local_normalizer[1];
-  threadgroup float local_meangwx[1];
+  alignas(16) threadgroup float local_sumx2[SIMD_SIZE];
+  alignas(16) threadgroup float local_sumgwx[SIMD_SIZE];
+  alignas(16) threadgroup float local_normalizer[1];
+  alignas(16) threadgroup float local_meangwx[1];
 
   // Read and accumulate locally
   for (uint r = 0; r < axis_size; r += lsize * N_READS) {
@@ -413,6 +423,8 @@ template <typename T, int N_READS = RMS_N_READS>
       }
     }
   }
+  clear_threadgroup_memory(
+      lidx, lsize, local_sumx2, local_sumgwx, local_normalizer, local_meangwx);
 }
 
 // clang-format off

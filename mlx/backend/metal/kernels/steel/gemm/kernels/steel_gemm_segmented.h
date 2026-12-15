@@ -24,7 +24,9 @@ template <
     const constant GEMMParams* params [[buffer(4)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint3 tid [[threadgroup_position_in_grid]]) {
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using gemm_kernel = GEMMKernel<
       T,
       T,
@@ -43,14 +45,15 @@ template <
   using loader_b_t = typename gemm_kernel::loader_b_t;
   using mma_t = typename gemm_kernel::mma_t;
 
+  // The whole threadgroup returns here, before it uses threadgroup memory.
   if (params->tiles_n <= static_cast<int>(tid.x) ||
       params->tiles_m <= static_cast<int>(tid.y)) {
     return;
   }
 
   // Prepare threadgroup memory
-  threadgroup T As[gemm_kernel::tgp_mem_size_a];
-  threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
+  alignas(16) threadgroup T As[gemm_kernel::tgp_mem_size_a];
+  alignas(16) threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
 
   // Find the block in A, B, C
   const int c_row = tid.y * BM;
@@ -263,4 +266,5 @@ template <
       mma_op.store_result_safe(C, params->ldd, short2(tgp_bn, tgp_bm));
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, As, Bs);
 }

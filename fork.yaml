@@ -690,6 +690,62 @@ def:
         - "mlx/backend/cpu/simd/base_simd.h"
         - "mlx/backend/cpu/simd/accelerate_simd.h"
         - "mlx/backend/cpu/binary.cpp"
+    - title: "Threadgroup scratch is cleared before each kernel exits"
+      description: |
+        Metal does not define the contents of threadgroup memory when a threadgroup starts,
+        and it does not clear that memory when a threadgroup ends. Every non-NAX kernel that
+        keeps data in a threadgroup array now zeroes the whole array before it returns.
+        `clear_threadgroup_memory` in `utils.h` runs a barrier, zeroes each array with
+        16-byte stores (byte stores for a tail that is not a multiple of 16), and runs a
+        second barrier. The stores are volatile, so the compiler keeps them. Each array is
+        declared `alignas(16)`. Weight-only arrays (the Winograd weight transform) are
+        cleared too, so the rule has no exceptions. Kernels where some threads returned early
+        (gemv and gemv_t, their masked forms, the small column reduction, FFT, arg reduce,
+        steel attention, the general implicit-GEMM convolution and the depthwise
+        convolution) now guard their work and their output stores instead, so every
+        simdgroup runs the same barriers and reaches the clear. A return before the clear is
+        kept only where the whole threadgroup exits before it uses threadgroup memory (tile
+        bounds, empty expert slots and masked-out output blocks), and a comment above it
+        says so. `python/tests/test_threadgroup_clear.py` checks these rules on the kernel
+        sources and checks that the helper zeroes whole arrays of odd sizes for odd
+        threadgroup sizes. The NAX kernels are not changed.
+      globs:
+        - "mlx/backend/metal/kernels/arg_reduce.metal"
+        - "mlx/backend/metal/kernels/conv.metal"
+        - "mlx/backend/metal/kernels/cross_entropy.h"
+        - "mlx/backend/metal/kernels/dot.h"
+        - "mlx/backend/metal/kernels/fft.h"
+        - "mlx/backend/metal/kernels/fp_quantized.h"
+        - "mlx/backend/metal/kernels/gated_delta_update.h"
+        - "mlx/backend/metal/kernels/gemv.h"
+        - "mlx/backend/metal/kernels/gemv_masked.h"
+        - "mlx/backend/metal/kernels/hadamard.h"
+        - "mlx/backend/metal/kernels/layer_norm.metal"
+        - "mlx/backend/metal/kernels/logsumexp.h"
+        - "mlx/backend/metal/kernels/quantized.h"
+        - "mlx/backend/metal/kernels/reduction/reduce_all.h"
+        - "mlx/backend/metal/kernels/reduction/reduce_col.h"
+        - "mlx/backend/metal/kernels/reduction/reduce_row.h"
+        - "mlx/backend/metal/kernels/rms_norm.metal"
+        - "mlx/backend/metal/kernels/scan.h"
+        - "mlx/backend/metal/kernels/scan.metal"
+        - "mlx/backend/metal/kernels/sdpa_vector.h"
+        - "mlx/backend/metal/kernels/softmax.h"
+        - "mlx/backend/metal/kernels/sort.h"
+        - "mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h"
+        - "mlx/backend/metal/kernels/steel/conv/kernels/steel_conv.h"
+        - "mlx/backend/metal/kernels/steel/conv/kernels/steel_conv.metal"
+        - "mlx/backend/metal/kernels/steel/conv/kernels/steel_conv_3d.h"
+        - "mlx/backend/metal/kernels/steel/conv/kernels/steel_conv_general.h"
+        - "mlx/backend/metal/kernels/steel/conv/kernels/steel_conv_general.metal"
+        - "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h"
+        - "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_gather.h"
+        - "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_masked.h"
+        - "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_segmented.h"
+        - "mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_splitk.h"
+        - "mlx/backend/metal/kernels/utils.h"
+        - "python/tests/test_threadgroup_clear.py"
+        - ".github/scripts/fork-tests/python-shards.json"
     - title: "Seeded Python tests"
       description: |
         Upstream Python tests draw their random input from unseeded `mx.random` and

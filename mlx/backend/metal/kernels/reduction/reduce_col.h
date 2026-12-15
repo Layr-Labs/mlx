@@ -16,28 +16,33 @@ template <typename T, typename U, typename Op, typename IdxT, int NDIMS>
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 gsize [[threadgroups_per_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
-    uint3 lsize [[threads_per_threadgroup]]) {
+    uint3 lsize [[threads_per_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   constexpr int n_reads = 4;
   Op op;
   LoopedElemToLoc<NDIMS, IdxT, (NDIMS > 2)> loop(reduce_ndim);
   const device T* row;
+
+  // lsize.y should be <= 8
+  alignas(16) threadgroup U shared_vals[32 * 8 * n_reads];
 
   U totals[n_reads];
   for (int i = 0; i < n_reads; i++) {
     totals[i] = Op::init;
   }
 
+  // Threads past the last column read and write nothing, but they stay to
+  // clear the threadgroup memory.
   IdxT column = IdxT(gid.x) * lsize.x * n_reads + lid.x * n_reads;
-  if (column >= reduction_stride) {
-    return;
-  }
+  bool in_bounds = column < reduction_stride;
   bool safe = column + n_reads <= reduction_stride;
 
   IdxT out_idx = gid.y + gsize.y * IdxT(gid.z);
   IdxT in_idx = elem_to_loc<IdxT>(out_idx, shape, strides, ndim);
   in += in_idx + column;
 
-  IdxT total_rows = IdxT(non_col_reductions) * IdxT(reduction_size);
+  IdxT total_rows =
+      in_bounds ? IdxT(non_col_reductions) * IdxT(reduction_size) : 0;
   loop.next(lid.y, reduce_shape, reduce_strides);
   for (IdxT r = lid.y; r < total_rows; r += lsize.y) {
     row = in + loop.location();
@@ -59,8 +64,6 @@ template <typename T, typename U, typename Op, typename IdxT, int NDIMS>
   }
 
   if (lsize.y > 1) {
-    // lsize.y should be <= 8
-    threadgroup U shared_vals[32 * 8 * n_reads];
     for (int i = 0; i < n_reads; i++) {
       shared_vals[lid.y * lsize.x * n_reads + lid.x * n_reads + i] = totals[i];
     }
@@ -79,7 +82,7 @@ template <typename T, typename U, typename Op, typename IdxT, int NDIMS>
     }
   }
 
-  if (lid.y == 0) {
+  if (in_bounds && lid.y == 0) {
     out += out_idx * IdxT(reduction_stride) + column;
     if (safe) {
       for (int i = 0; i < n_reads; i++) {
@@ -91,6 +94,7 @@ template <typename T, typename U, typename Op, typename IdxT, int NDIMS>
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_vals);
 }
 
 template <typename T, typename U, typename Op, typename IdxT, int NDIMS>
@@ -110,7 +114,8 @@ template <typename T, typename U, typename Op, typename IdxT, int NDIMS>
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 gsize [[threadgroups_per_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
-    uint3 lsize [[threads_per_threadgroup]]) {
+    uint3 lsize [[threads_per_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   Op op;
   LoopedElemToLoc<NDIMS, IdxT, (NDIMS > 2)> loop(reduce_ndim);
   const device T* row;
@@ -129,7 +134,7 @@ template <typename T, typename U, typename Op, typename IdxT, int NDIMS>
     loop.next(lsize.y * gsize.z, reduce_shape, reduce_strides);
   }
 
-  threadgroup U shared_vals[32 * 32];
+  alignas(16) threadgroup U shared_vals[32 * 32];
   shared_vals[lid.y * lsize.x + lid.x] = total;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lid.y == 0) {
@@ -139,6 +144,7 @@ template <typename T, typename U, typename Op, typename IdxT, int NDIMS>
     out[gid.z * IdxT(out_size) + out_idx * IdxT(reduction_stride) + lid.x] =
         total;
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_vals);
 }
 
 /**
@@ -176,14 +182,16 @@ template <
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 gsize [[threadgroups_per_grid]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   Op op;
   constexpr int n_simdgroups = 8;
   constexpr short tgp_size = n_simdgroups * simd_size;
   constexpr short n_reads = (BM * BN) / tgp_size;
   constexpr short n_read_blocks = BN / n_reads;
 
-  threadgroup U shared_vals[BN * BM];
+  alignas(16) threadgroup U shared_vals[BN * BM];
   U totals[n_reads];
   LoopedElemToLoc<NDIMS, IdxT, (NDIMS > 2)> loop(reduce_ndim);
   const device T* row;
@@ -290,6 +298,7 @@ template <
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_vals);
 }
 
 template <
@@ -317,7 +326,9 @@ template <
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 gsize [[threadgroups_per_grid]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   Op op;
   constexpr int n_simdgroups = 8;
   constexpr short tgp_size = n_simdgroups * simd_size;
@@ -327,7 +338,7 @@ template <
   constexpr short outer_blocks = 32;
   static_assert(BM == 32, "BM should be equal to 32");
 
-  threadgroup U shared_vals[BN * BM];
+  alignas(16) threadgroup U shared_vals[BN * BM];
   U totals[n_reads];
   LoopedElemToLoc<NDIMS, IdxT, (NDIMS > 2)> loop(reduce_ndim);
   const device T* row;
@@ -397,4 +408,5 @@ template <
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_vals);
 }

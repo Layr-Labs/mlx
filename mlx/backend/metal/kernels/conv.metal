@@ -392,11 +392,11 @@ winograd_conv_2d_weight_transform(
     device T* wt_out [[buffer(1)]],
     const constant int& C [[buffer(2)]],
     const constant int& O [[buffer(3)]],
-    uint tid [[threadgroup_position_in_grid]],
+    uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint lidx [[thread_index_in_threadgroup]],
-    uint lsize [[threads_per_threadgroup]]) {
+    uint3 lsize [[threads_per_threadgroup]]) {
   using WGT = WinogradTransforms<M, R, 8>;
 
   // Get lane position in simdgroup
@@ -415,7 +415,7 @@ winograd_conv_2d_weight_transform(
   Gt.thread_elements()[1] = WGT::wt_transform[sn + 1][sm];
 
   // Move to the correct output filter
-  size_t ko = BO * tid + simd_group_id;
+  size_t ko = BO * tid.x + simd_group_id;
   wt_in += ko * R * R * C;
 
   // wt_out is stored transposed (A x A x C x O)
@@ -457,7 +457,7 @@ winograd_conv_2d_weight_transform(
     wt_out_0 += BC * O;
     wt_out_1 += BC * O;
   }
-  clear_threadgroup_memory(lidx, lsize, Ws);
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, Ws);
 }
 
 #define instantiate_winograd_conv_2d_weight_transform_base(name, itype, bc)   \
@@ -468,11 +468,11 @@ winograd_conv_2d_weight_transform(
       device itype* wt_out [[buffer(1)]],                                     \
       const constant int& C [[buffer(2)]],                                    \
       const constant int& O [[buffer(3)]],                                    \
-      uint tid [[threadgroup_position_in_grid]],                              \
+      uint3 tid [[threadgroup_position_in_grid]],                             \
       uint simd_group_id [[simdgroup_index_in_threadgroup]],                  \
       uint simd_lane_id [[thread_index_in_simdgroup]],                        \
       uint lidx [[thread_index_in_threadgroup]],                              \
-      uint lsize [[threads_per_threadgroup]]);
+      uint3 lsize [[threads_per_threadgroup]]);
 
 template <typename T, int BC, int WM, int WN, int M = 6, int R = 3>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void

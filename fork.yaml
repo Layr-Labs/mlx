@@ -85,6 +85,29 @@ def:
         - "mlx/backend/common/command_buffer_limits.h"
         - "mlx/backend/metal/device.h"
         - "mlx/backend/metal/device.cpp"
+    - title: "Default library from caller-owned bytes"
+      description: |
+        `metal::set_metallib_data(data, size, release, context)` (C:
+        `mlx_metal_set_metallib_data`) makes MLX create the default library (`mlx.metallib`)
+        with `newLibraryWithData:error:` from bytes the caller owns, not from a file. MLX wraps
+        the bytes in dispatch data without a copy, so Metal gets the same bytes that the
+        caller read and hashed; a file that changes later cannot change the library. MLX
+        calls `release(context)` once, when the last reference to the bytes is released (it
+        keeps its own reference until Metal has made the library), and also when the call
+        fails. The call is accepted once, before the default library loads; a later or second
+        call fails. The bytes have priority over `set_metallib_path`, and when Metal refuses
+        them, MLX loads no file and refuses each later load too.
+        `tests/standalone/metallib_data_metal.cpp` runs one case in each ctest process: bytes
+        loaded while the file on disk and the path override hold other bytes, refused bytes
+        with a valid path override, a late call, a second call, empty bytes and the C call.
+      globs:
+        - "mlx/backend/metal/metallib_data.h"
+        - "mlx/backend/metal/metal.h"
+        - "mlx/backend/metal/no_metal.cpp"
+        - "mlx/backend/metal/device.cpp"
+        - "tests/standalone/metallib_data_metal.cpp"
+        - "tests/CMakeLists.txt"
+        - ".github/workflows/fork-tests.yml"
     - title: "Steel affine quantized matmul: prompt-sized output tiles"
       description: |
         On a GPU without neural accelerators the steel `affine_qmm_t` kernel computed every

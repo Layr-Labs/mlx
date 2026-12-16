@@ -22,6 +22,18 @@ MLX_API const
     std::unordered_map<std::string, std::variant<std::string, size_t>>&
     device_info();
 
+/* Create the default library (mlx.metallib) from the `size` bytes at `data`,
+ * not from a file. Metal gets these bytes, not a copy. MLX calls
+ * `release(context)` once when Metal no longer uses them, and also when the
+ * call throws (`release` can be null). Call it once, before the first GPU
+ * operation; a later call throws. The bytes have priority over
+ * set_metallib_path. If Metal refuses them, MLX does not load a file. */
+MLX_API void set_metallib_data(
+    const void* data,
+    size_t size,
+    void (*release)(void* context),
+    void* context);
+
 /* Set a custom path to mlx.metallib. Must be called before any MLX operation.
  */
 MLX_API void set_metallib_path(const std::string& path);

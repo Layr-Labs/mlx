@@ -32,7 +32,9 @@ template <typename T, int N, int max_radix, int read_width, int stride = 1>
     device T* out [[buffer(1)]],
     constant const float& scale,
     uint3 elem [[thread_position_in_grid]],
-    uint3 grid [[threads_per_grid]]) {
+    uint3 grid [[threads_per_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   // Compute a Hadamard transform of size N = 2^k
   //
   // Equivalent to:
@@ -49,7 +51,7 @@ template <typename T, int N, int max_radix, int read_width, int stride = 1>
   int batch_idx = elem.y * N * stride + elem.z;
   short i = elem.x;
 
-  threadgroup T buf[N];
+  alignas(16) threadgroup T buf[N];
 
   // Read values from device
   if (stride == 1) {
@@ -136,6 +138,7 @@ template <typename T, int N, int max_radix, int read_width, int stride = 1>
           buf[j * num_threads + i];
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, buf);
 }
 
 template <typename T, int N, int M, int read_width>

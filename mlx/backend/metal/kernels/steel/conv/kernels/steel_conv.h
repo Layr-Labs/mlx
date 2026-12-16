@@ -23,7 +23,9 @@ implicit_gemm_conv_2d(
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using namespace mlx::steel;
 
   (void)lid;
@@ -112,13 +114,14 @@ implicit_gemm_conv_2d(
       shape_a_cols,
       shape_b_cols>;
 
-  threadgroup T As[tgp_mem_size_a];
-  threadgroup T Bs[tgp_mem_size_b];
+  alignas(16) threadgroup T As[tgp_mem_size_a];
+  alignas(16) threadgroup T Bs[tgp_mem_size_b];
 
   const int tid_y = ((tid.y) << gemm_params->swizzle_log) +
       ((tid.x) & ((1 << gemm_params->swizzle_log) - 1));
   const int tid_x = (tid.x) >> gemm_params->swizzle_log;
 
+  // The whole threadgroup returns here, before it uses threadgroup memory.
   if (gemm_params->tiles_n <= tid_x || gemm_params->tiles_m <= tid_y) {
     return;
   }
@@ -173,4 +176,5 @@ implicit_gemm_conv_2d(
   short tgp_bn = min(BN, gemm_params->N - c_col);
   const int ldc = N * params->groups;
   mma_op.store_result_safe(C, ldc, short2(tgp_bn, tgp_bm));
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, As, Bs);
 }

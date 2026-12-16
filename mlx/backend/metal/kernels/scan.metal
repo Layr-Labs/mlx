@@ -23,7 +23,8 @@ using namespace metal;
       uint3 lid [[thread_position_in_threadgroup]],                     \
       uint3 lsize [[threads_per_threadgroup]],                          \
       uint simd_lane_id [[thread_index_in_simdgroup]],                  \
-      uint simd_group_id [[simdgroup_index_in_threadgroup]]);
+      uint simd_group_id [[simdgroup_index_in_threadgroup]],            \
+      uint lidx [[thread_index_in_threadgroup]]);
 
 #define instantiate_strided_scan(                                    \
     name, itype, otype, op, inclusive, reverse, nreads)              \
@@ -38,7 +39,9 @@ using namespace metal;
       uint3 gsize [[threadgroups_per_grid]],                         \
       uint3 lid [[thread_position_in_threadgroup]],                  \
       uint simd_lane_id [[thread_index_in_simdgroup]],               \
-      uint simd_group_id [[simdgroup_index_in_threadgroup]]);
+      uint simd_group_id [[simdgroup_index_in_threadgroup]],         \
+      uint lidx [[thread_index_in_threadgroup]],                     \
+      uint3 lsize [[threads_per_threadgroup]]);
 
 #define instantiate_scan_helper(name, itype, otype, op, nreads)                                \
   instantiate_contiguous_scan(inclusive_##name, itype, otype, op, true, false, nreads)         \

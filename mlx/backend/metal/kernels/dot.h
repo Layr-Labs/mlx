@@ -19,7 +19,9 @@ template <
     uint tid [[thread_position_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint tg_id [[threadgroup_position_in_grid]]) {
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint lsize [[threads_per_threadgroup]]) {
   constexpr int VEC = 16 / sizeof(T);
   int start = (tg_id * TG_SIZE + simd_id * 32) * ITEMS_PER_THREAD + lane * VEC;
 
@@ -47,7 +49,7 @@ template <
     }
   }
 
-  threadgroup float smem[SIMD_GROUPS];
+  alignas(16) threadgroup float smem[SIMD_GROUPS];
 
   float sum = c[0] + c[1] + c[2] + c[3];
   sum = simd_sum(sum);
@@ -65,4 +67,5 @@ template <
       output[tg_id] = sum;
     }
   }
+  clear_threadgroup_memory(lidx, lsize, smem);
 }

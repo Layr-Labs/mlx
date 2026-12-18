@@ -274,8 +274,9 @@ template <
     uint3 lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_per_group [[simdgroups_per_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
-  threadgroup U shared_vals[simd_size * N_WRITES];
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup U shared_vals[simd_size * N_WRITES];
   U totals[N_WRITES];
 
   // Move to the row
@@ -302,6 +303,7 @@ template <
       out[i] = totals[i];
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_vals);
 }
 
 template <
@@ -328,9 +330,10 @@ template <
     uint3 lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_per_group [[simdgroups_per_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   Op op;
-  threadgroup U shared_vals[simd_size];
+  alignas(16) threadgroup U shared_vals[simd_size];
   U total = Op::init;
 
   IdxT out_idx = gid.y + gsize.y * IdxT(gid.z);
@@ -367,4 +370,5 @@ template <
   if (lid.x == 0) {
     out[out_idx] = total;
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_vals);
 }

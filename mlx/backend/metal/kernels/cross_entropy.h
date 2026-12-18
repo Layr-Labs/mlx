@@ -13,13 +13,14 @@ template <
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   in += gid * size_t(axis_size);
 
   constexpr int SIMD_SIZE = 32;
 
-  threadgroup AccT local_max[SIMD_SIZE];
-  threadgroup AccT local_normalizer[SIMD_SIZE];
+  alignas(16) threadgroup AccT local_max[SIMD_SIZE];
+  alignas(16) threadgroup AccT local_normalizer[SIMD_SIZE];
 
   int y_n = targets[gid];
   y_n = (y_n < 0) ? y_n + axis_size : y_n;
@@ -81,6 +82,7 @@ template <
     AccT gap = maxval - x_t;
     out[gid] = isinf(maxval) ? float(gap) : float(log(normalizer) + gap);
   }
+  clear_threadgroup_memory(lidx, lsize, local_max, local_normalizer);
 }
 
 template <

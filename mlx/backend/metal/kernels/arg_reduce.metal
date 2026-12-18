@@ -98,7 +98,8 @@ template <typename T, typename Op, int N_READS = 4>
     uint3 lsize [[threads_per_threadgroup]],
     uint simd_size [[threads_per_simdgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   // Shapes and strides *do not* contain the reduction axis. The reduction size
   // and stride are provided in axis_stride and axis_size.
   //
@@ -123,7 +124,7 @@ template <typename T, typename Op, int N_READS = 4>
 
   IndexValPair<T> best{0, Op::init};
 
-  threadgroup IndexValPair<T> local_data[32];
+  alignas(16) threadgroup IndexValPair<T> local_data[32];
 
   // Loop over the reduction axis in lsize*N_READS buckets
   for (uint r = 0; r < ceildiv(axis_size, N_READS * lsize.x); r++) {
@@ -153,24 +154,24 @@ template <typename T, typename Op, int N_READS = 4>
     local_data[simd_group_id] = best;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_group_id != 0) {
-    return;
-  }
+  if (simd_group_id == 0) {
+    // Read the appropriate value from local data and perform one simd
+    // reduction
+    uint simd_groups = ceildiv(lsize.x, simd_size);
+    if (simd_lane_id < simd_groups) {
+      best = local_data[simd_lane_id];
+    }
+    for (uint offset = simd_size / 2; offset > 0; offset /= 2) {
+      IndexValPair<T> neighbor = simd_shuffle_down(best, offset);
+      best = op.reduce(best, neighbor);
+    }
 
-  // Read the appropriate value from local data and perform one simd reduction
-  uint simd_groups = ceildiv(lsize.x, simd_size);
-  if (simd_lane_id < simd_groups) {
-    best = local_data[simd_lane_id];
+    // Finally write the output
+    if (lid.x == 0) {
+      out[out_idx] = best.index;
+    }
   }
-  for (uint offset = simd_size / 2; offset > 0; offset /= 2) {
-    IndexValPair<T> neighbor = simd_shuffle_down(best, offset);
-    best = op.reduce(best, neighbor);
-  }
-
-  // Finally write the output
-  if (lid.x == 0) {
-    out[out_idx] = best.index;
-  }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, local_data);
 }
 
 // clang-format off

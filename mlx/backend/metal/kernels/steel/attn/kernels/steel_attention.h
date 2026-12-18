@@ -82,7 +82,9 @@ template <
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) { // clang-format on
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) { // clang-format on
 
   // Pacifying compiler
   (void)lid;
@@ -131,8 +133,8 @@ template <
   constexpr bool q_in_registers = (WN == 2) && (BK == 32 || sizeof(T) == 4);
   constexpr short q_tgp_mem_s = q_in_registers ? 1 : BQ * (BD + padQ);
 
-  threadgroup T Q_smem[q_tgp_mem_s];
-  threadgroup T KV_smem[tgp_mem_s];
+  alignas(16) threadgroup T Q_smem[q_tgp_mem_s];
+  alignas(16) threadgroup T KV_smem[tgp_mem_s];
 
   threadgroup T* Qs = Q_smem;
   threadgroup T* Ks = KV_smem;
@@ -560,11 +562,12 @@ template <
   if (!align_Q && int(tid.x) == (params->NQ_aligned)) {
     auto dst_tile_dims = short2(BVh - sn, params->qL_rem - (tm + sm));
 
-    if (dst_tile_dims.x <= 0 || dst_tile_dims.y <= 0)
-      return;
-
-    Otile.template store_safe<T, 1, 1>(O, params->O_strides[2], dst_tile_dims);
+    if (dst_tile_dims.x > 0 && dst_tile_dims.y > 0) {
+      Otile.template store_safe<T, 1, 1>(
+          O, params->O_strides[2], dst_tile_dims);
+    }
   } else {
     Otile.template store<T, 1, 1>(O, params->O_strides[2]);
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, Q_smem, KV_smem);
 }

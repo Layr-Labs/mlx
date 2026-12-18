@@ -16,9 +16,10 @@ template <
     uint3 lsize [[threads_per_threadgroup]],
     uint simd_per_group [[simdgroups_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   Op op;
-  threadgroup U shared_vals[simd_size];
+  alignas(16) threadgroup U shared_vals[simd_size];
 
   U total = Op::init;
   IdxT start_idx = gid.y * IdxT(row_size);
@@ -63,4 +64,5 @@ template <
   if (lid.x == 0) {
     out[gid.y] = total;
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_vals);
 }

@@ -5062,7 +5062,7 @@ TEST_CASE("quantized matmul casts on the caller's stream") {
   auto biases = astype(quantized[2], bfloat16);
   auto x = ones({1, 64}, float32);
   auto out = quantized_matmul(
-      x, quantized[0], scales, biases, true, 64, 4, "affine", s);
+      x, quantized[0], scales, biases, true, 64, 4, "affine", std::nullopt, s);
   // x is float32 already; the bfloat16 scales and biases are cast to it.
   CHECK(out.primitive().stream() == s);
   CHECK(out.inputs()[2].primitive().stream() == s);

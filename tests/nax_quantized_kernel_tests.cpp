@@ -117,7 +117,7 @@ TEST_CASE("NAX affine K-split split-K and direct staged routes") {
       eval(x_all);
 
       auto out_max = quantized_matmul(
-          x_all, q[0], q[1], q[2], true, 64, 4, "affine", Device::gpu);
+          x_all, q[0], q[1], q[2], true, 64, 4, "affine", std::nullopt, Device::gpu);
       eval(out_max);
 
       double tol = dtype == bfloat16 ? 8e-2 : 2e-2;
@@ -129,7 +129,7 @@ TEST_CASE("NAX affine K-split split-K and direct staged routes") {
             transpose(dq, Device::cpu),
             Device::cpu);
         auto actual = quantized_matmul(
-            x, q[0], q[1], q[2], true, 64, 4, "affine", Device::gpu);
+            x, q[0], q[1], q[2], true, 64, 4, "affine", std::nullopt, Device::gpu);
         eval(ref, actual);
         CHECK(allclose(
                   astype(actual, float32, Device::cpu),
@@ -208,7 +208,7 @@ TEST_CASE(
           transpose(dq, Device::cpu),
           Device::cpu);
       auto actual = quantized_matmul(
-          x, q[0], q[1], std::nullopt, true, 16, 4, "nvfp4", Device::gpu);
+          x, q[0], q[1], std::nullopt, true, 16, 4, "nvfp4", std::nullopt, Device::gpu);
       eval(ref, actual);
       CHECK(allclose(
                 astype(actual, float32, Device::cpu),
@@ -262,7 +262,7 @@ TEST_CASE(
           swapaxes(dq, -1, -2, Device::cpu),
           Device::cpu);
       auto aligned_out = quantized_matmul(
-          x, q[0], q[1], std::nullopt, true, 16, 4, "nvfp4", Device::gpu);
+          x, q[0], q[1], std::nullopt, true, 16, 4, "nvfp4", std::nullopt, Device::gpu);
 
       auto w_mis = offset_view(q[0], 1);
       auto s_mis = offset_view(q[1], 1);
@@ -272,7 +272,7 @@ TEST_CASE(
       REQUIRE(s_mis.flags().row_contiguous);
 
       auto fallback_out = quantized_matmul(
-          x, w_mis, s_mis, std::nullopt, true, 16, 4, "nvfp4", Device::gpu);
+          x, w_mis, s_mis, std::nullopt, true, 16, 4, "nvfp4", std::nullopt, Device::gpu);
       eval(ref, aligned_out, fallback_out);
       CHECK(allclose(
                 astype(aligned_out, float32, Device::cpu),
@@ -322,7 +322,7 @@ TEST_CASE(
             transpose(dq, Device::cpu),
             Device::cpu);
         auto actual = quantized_matmul(
-            x, q[0], q[1], std::nullopt, true, 16, 4, "nvfp4", Device::gpu);
+            x, q[0], q[1], std::nullopt, true, 16, 4, "nvfp4", std::nullopt, Device::gpu);
         eval(ref, actual);
         CHECK(allclose(
                   astype(actual, float32, Device::cpu),

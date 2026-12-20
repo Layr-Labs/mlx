@@ -45,6 +45,7 @@ def:
         - ".github/actions/test-array-api/action.yml"
         - ".github/actions/test-macos/action.yml"
         - ".github/scripts/check_stream_args.py"
+        - ".github/scripts/build-sanitizer-tests.sh"
         - ".github/workflows/actions.lock"
     - title: "Metal eval: use-after-free with mid-eval synchronization"
       description: |

@@ -69,7 +69,7 @@ Weights weights(const std::string& mode, int N, int K, uint64_t seed) {
 
 array product(const Weights& q, const array& x) {
   return quantized_matmul(
-      x, q.w, q.scales, q.biases, true, q.group_size, 4, q.mode, Device::gpu);
+      x, q.w, q.scales, q.biases, true, q.group_size, 4, q.mode, std::nullopt, Device::gpu);
 }
 
 // Each row of x [R, K] as its own product in one launch: x [R, 1, K] and the
@@ -86,6 +86,7 @@ array single_rows(const Weights& q, const array& x) {
       q.group_size,
       4,
       q.mode,
+      std::nullopt,
       Device::gpu);
   return squeeze(y, 1, Device::gpu);
 }

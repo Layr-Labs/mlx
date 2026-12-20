@@ -256,3 +256,30 @@ instantiate_quantized_all_groups(float)
 instantiate_quantized_all_groups(float16_t)
 instantiate_quantized_all_groups(bfloat16_t)
 // clang-format on
+
+instantiate_kernel(
+    "affine_gather_qmm_gemma4_expert_tiles_bfloat16_t_gs_64_b_4_alN_true_bm_32_bn_32_bk_32",
+    affine_gather_qmm_gemma4_expert_tiles,
+    bfloat16_t,
+    64,
+    4,
+    true,
+    32,
+    32,
+    32)
+
+// Sorted expert-tile descriptor builders. The E=128 instantiation keeps the
+// historical Gemma 4 host name; E=256 serves Qwen 3.5/3.6 MoE. The tile
+// kernel instantiation above is expert-count agnostic (K/N are runtime
+// arguments) and is shared by both routes.
+instantiate_kernel(
+    "build_gemma4_sorted_expert_tiles_bm32",
+    build_sorted_expert_tiles_bm32,
+    128)
+
+instantiate_kernel(
+    "build_sorted_expert_tiles_bm32_e256",
+    build_sorted_expert_tiles_bm32,
+    256)
+
+    // clang-format on

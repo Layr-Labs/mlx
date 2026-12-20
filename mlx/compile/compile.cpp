@@ -1,3 +1,4 @@
+#include <unordered_set>
 // Copyright © 2023-2024 Apple Inc.
 
 #include <atomic>
@@ -173,6 +174,27 @@ std::uintptr_t get_function_address(const std::function<T(U...)>& fun) {
   return reinterpret_cast<std::uintptr_t>(*fun_ptr);
 }
 
+class CompileCache;
+
+class CompileCacheRegistry {
+ public:
+  void add(CompileCache* cache);
+  void remove(CompileCache* cache);
+  void erase(std::uintptr_t fun_id);
+  void clear();
+
+ private:
+  std::mutex mutex_;
+  std::unordered_set<CompileCache*> caches_;
+};
+
+CompileCacheRegistry& compile_cache_registry() {
+  // Intentionally process-lifetime: thread-local compile caches can be torn
+  // down after ordinary static destruction has started.
+  static auto* registry = new CompileCacheRegistry();
+  return *registry;
+}
+
 class CompileCache {
  public:
   struct CacheEntry {
@@ -191,6 +213,11 @@ class CompileCache {
   CompileCache() {
     // Make sure the allocator is fully initialized before the compiler cache.
     allocator::allocator();
+    compile_cache_registry().add(this);
+  }
+
+  ~CompileCache() {
+    compile_cache_registry().remove(this);
   }
 
   // Returns a reference to a CacheEntry which can be updated by the caller to
@@ -284,6 +311,30 @@ class CompileCache {
       cache_;
   std::shared_mutex mutex_;
 };
+
+void CompileCacheRegistry::add(CompileCache* cache) {
+  std::unique_lock lock(mutex_);
+  caches_.insert(cache);
+}
+
+void CompileCacheRegistry::remove(CompileCache* cache) {
+  std::unique_lock lock(mutex_);
+  caches_.erase(cache);
+}
+
+void CompileCacheRegistry::erase(std::uintptr_t fun_id) {
+  std::unique_lock lock(mutex_);
+  for (auto* cache : caches_) {
+    cache->erase(fun_id);
+  }
+}
+
+void CompileCacheRegistry::clear() {
+  std::unique_lock lock(mutex_);
+  for (auto* cache : caches_) {
+    cache->clear();
+  }
+}
 
 std::shared_ptr<CompileCache>& compile_cache_unsafe() {
   static thread_local auto cache = std::make_shared<CompileCache>();
@@ -410,10 +461,18 @@ void compile_erase(const CompileCacheWeakPtr& cache, std::uintptr_t fun_id) {
   }
 }
 
+void compile_erase(std::uintptr_t fun_id) {
+  compile_cache_registry().erase(fun_id);
+}
+
 void compile_clear_cache(const CompileCacheWeakPtr& cache) {
   if (auto p = cache.lock()) {
     p->clear();
   }
+}
+
+void compile_clear_cache() {
+  compile_cache_registry().clear();
 }
 
 } // namespace detail
@@ -428,8 +487,8 @@ ArrayFunction compile(ArrayFunction fun, bool shapeless /* false */) {
     // lifetime
     return detail::compile(std::move(fun), fun_id, shapeless);
   } else {
-    auto cleanup = [cache = detail::compile_cache()](auto* p) {
-      detail::compile_erase(cache, reinterpret_cast<std::uintptr_t>(p));
+    auto cleanup = [](auto* p) {
+      detail::compile_erase(reinterpret_cast<std::uintptr_t>(p));
       delete p;
     };
     auto pfun = std::shared_ptr<ArrayFunction>(new ArrayFunction{fun}, cleanup);

@@ -4,6 +4,7 @@
 #include <thread>
 
 #include "mlx/allocator.h"
+#include "mlx/config.h"
 #include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/eval.h"
 #include "mlx/compile_impl.h"
@@ -42,6 +43,20 @@ void clear_streams() {
 
 namespace scheduler {
 
+namespace {
+
+thread_local int defer_stream_errors = 0;
+
+} // namespace
+
+DeferStreamErrors::DeferStreamErrors() {
+  ++defer_stream_errors;
+}
+
+DeferStreamErrors::~DeferStreamErrors() {
+  --defer_stream_errors;
+}
+
 struct StreamThread {
   std::mutex mtx;
   std::queue<std::function<void()>> q;
@@ -79,7 +94,7 @@ struct StreamThread {
   }
 
   void enqueue(std::function<void()> f) {
-    if (is_main_thread()) {
+    if (is_main_thread() && defer_stream_errors == 0) {
       error.check();
     }
     {
@@ -96,7 +111,10 @@ struct StreamThread {
 
 void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
   int n = n_active_tasks_.load();
-  if (n <= MAX_ACTIVE_TASKS && !(n > 0 && allocator::over_memory_limit())) {
+  static const int max_tasks = config::get("MLX_MAX_ACTIVE_TASKS", MAX_ACTIVE_TASKS);
+  static const int cpu_limit = config::get("MLX_MAX_ACTIVE_CPU_TASKS", 0);
+  int cpu = cpu_limit > 0 ? n_active_cpu_tasks_.load() : 0;
+  if (n - cpu <= max_tasks && cpu <= std::max(0, cpu_limit) && !(n > 0 && allocator::over_memory_limit())) {
     return;
   }
   // Commit any open streams

@@ -30,7 +30,6 @@ void eval(array& arr, bool needs_fence) {
   auto pool = metal::new_scoped_memory_pool();
   auto s = arr.primitive().stream();
   auto& encoder = metal::get_command_encoder(s);
-  auto* command_buffer = encoder.get_command_buffer();
 
   auto outputs = arr.outputs();
   {
@@ -41,7 +40,8 @@ void eval(array& arr, bool needs_fence) {
       inputs = arr.inputs();
     }
 
-    debug_set_primitive_buffer_label(command_buffer, arr.primitive());
+    debug_set_primitive_buffer_label(
+        encoder.get_command_buffer(), arr.primitive());
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
   // The kernel is queued, so a later failure must not run it again.
@@ -50,19 +50,26 @@ void eval(array& arr, bool needs_fence) {
     sib.set_status(array::Status::evaluated);
   }
 
-  // Use a std::vector backed unordered_set, which is effient to insert/erase,
-  // and cheap to move.
-  SmallUnorderedSet<std::shared_ptr<array::Data>, 0> buffers;
-
+  // Keep the inputs and siblings alive until the command buffer completes;
+  // the output is skipped when an input donated its buffer to it. Retention
+  // is batched per command buffer (`retain_until_completed`): a hash set plus
+  // a Metal completion handler per primitive dominated host-side encode time
+  // for decode-sized kernels. Retained AFTER eval_gpu, into the encoder's
+  // current buffer: a primitive that synchronizes mid-eval (e.g. the
+  // expert-tile route's descriptor retract check) commits and replaces the
+  // buffer, and the current one holds the tail of this primitive's work,
+  // which is exactly what the inputs must outlive. A duplicate input is
+  // retained twice, which only costs one more reference.
+  auto* out_data = arr.data_shared_ptr().get();
   for (auto& in : arr.inputs()) {
-    buffers.insert(in.data_shared_ptr());
+    if (in.data_shared_ptr().get() != out_data) {
+      encoder.retain_until_completed(in.data_shared_ptr());
+    }
   }
-  for (auto& s : arr.siblings()) {
-    buffers.insert(s.data_shared_ptr());
-  }
-  // Remove the output if it was donated to by an input
-  if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
-    buffers.erase(it);
+  for (auto& sib : arr.siblings()) {
+    if (sib.data_shared_ptr().get() != out_data) {
+      encoder.retain_until_completed(sib.data_shared_ptr());
+    }
   }
 
 #ifndef NDEBUG
@@ -71,23 +78,18 @@ void eval(array& arr, bool needs_fence) {
 
   // Retain the raw buffer of output when it is passed to another stream, see
   // test_gpu_output_read_on_other_stream_lifetime for the test case.
-  NS::SharedPtr<MTL::Buffer> buf;
   if (needs_fence) {
     if (auto* ptr = arr.buffer().ptr(); ptr) {
-      buf = NS::RetainPtr(static_cast<MTL::Buffer*>(ptr));
+      auto* buffer = static_cast<MTL::Buffer*>(ptr);
+      encoder.retain_until_completed(std::shared_ptr<void>(
+          buffer->retain(), [](void* p) { static_cast<MTL::Buffer*>(p)->release(); }));
     }
   }
 
   if (encoder.needs_commit()) {
     encoder.end_encoding();
     auto active = std::make_shared<scheduler::ActiveTask>(s);
-    encoder.commit([active,
-                    buffers = std::move(buffers),
-                    buf = std::move(buf)]() { active->done(); });
-  } else {
-    command_buffer->addCompletedHandler(
-        [buffers = std::move(buffers),
-         buf = std::move(buf)](MTL::CommandBuffer* cbuf) {});
+    encoder.commit([active]() { active->done(); });
   }
 }
 

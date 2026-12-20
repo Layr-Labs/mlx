@@ -16,7 +16,44 @@ if(MLX_BUILD_CUDA)
 endif()
 
 if(MLX_BUILD_METAL)
-  list(APPEND GPU_TEST_SOURCES residency_tests.cpp)
+  add_executable(metal_fence_chain metal_fence_chain.cpp)
+  target_link_libraries(metal_fence_chain PRIVATE mlx)
+  foreach(ops IN ITEMS 8 50 1024)
+    add_test(NAME metal_fence_chain_${ops} COMMAND metal_fence_chain)
+    set_tests_properties(
+      metal_fence_chain_${ops}
+      PROPERTIES TIMEOUT 60 ENVIRONMENT
+                 "MLX_METAL_FAST_SYNCH=1;MLX_MAX_OPS_PER_BUFFER=${ops}")
+  endforeach()
+  list(
+    APPEND
+    GPU_TEST_SOURCES
+    residency_tests.cpp
+    gptoss_mxfp4_tests.cpp
+    quantized_tile_tests.cpp
+    qmv_batch_invariant_tests.cpp
+    nax_quantized_kernel_tests.cpp)
+  # MLX reads MLX_QMV_BATCH_INVARIANT once in each process, so this entry runs
+  # the case again in a new process with the switch on. The tests entries run it
+  # with the switch off. The entry fails also if no test case has this name.
+  add_test(
+    NAME qmv_batch_invariant
+    COMMAND
+      tests
+      "--test-case=quantized matmul rows keep their bits below the vector limit"
+  )
+  set_tests_properties(
+    qmv_batch_invariant
+    PROPERTIES ENVIRONMENT "MLX_QMV_BATCH_INVARIANT=1" PASS_REGULAR_EXPRESSION
+               "test cases: +1 \\| +1 passed \\| +0 failed")
+  add_test(
+    NAME nax_ksplit_enabled
+    COMMAND tests
+            "--test-case=NAX affine K-split split-K and direct staged routes")
+  set_tests_properties(
+    nax_ksplit_enabled
+    PROPERTIES ENVIRONMENT "MLX_NAX_KSPLIT=1" PASS_REGULAR_EXPRESSION
+               "test cases: +1 \\| +1 passed \\| +0 failed")
 endif()
 
 if(TARGET jaccl)
@@ -43,6 +80,7 @@ target_sources(
           custom_vjp_tests.cpp
           creations_tests.cpp
           device_tests.cpp
+          distributed_sealed_stream_tests.cpp
           einsum_tests.cpp
           export_import_tests.cpp
           eval_tests.cpp
@@ -63,6 +101,50 @@ target_link_options(tests PRIVATE ${SANITIZER_LINK_FLAGS})
 
 doctest_discover_tests(tests)
 add_test(NAME tests COMMAND tests)
+
+# The standalone tests of the process allocation cap. The cap is install-once in
+# each process, so these tests are not in the tests binary. Each ctest entry
+# runs in a fresh process, and the Metal test runs one case in each process.
+if(MLX_BUILD_METAL)
+  add_executable(
+    process_allocation_cap
+    ${PROJECT_SOURCE_DIR}/tests/standalone/process_allocation_cap.cpp)
+  target_link_libraries(process_allocation_cap PRIVATE mlx)
+  # The test checks its results with assert().
+  target_compile_options(process_allocation_cap PRIVATE -UNDEBUG)
+  add_test(NAME process_allocation_cap COMMAND process_allocation_cap)
+
+  add_executable(
+    process_allocation_cap_metal
+    ${PROJECT_SOURCE_DIR}/tests/standalone/process_allocation_cap_metal.cpp)
+  # The test replaces Metal device methods with the Objective-C runtime.
+  target_link_libraries(process_allocation_cap_metal PRIVATE mlx objc)
+  foreach(
+    case
+    install
+    retained
+    churn
+    foreign
+    gpu
+    late
+    concurrent
+    footprint-delta
+    gpu-footprint
+    nil-foreign
+    registration-capped
+    registration-foreign
+    registration-ordinary
+    registration-ordinary-foreign)
+    add_test(NAME process_allocation_cap_metal.${case}
+             COMMAND process_allocation_cap_metal ${case})
+    # The registration cases exit with 77 when the device has no residency sets,
+    # so ctest reports them as skipped.
+    if(case MATCHES "^registration-")
+      set_tests_properties(process_allocation_cap_metal.${case}
+                           PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+  endforeach()
+endif()
 
 if(MLX_BUILD_METAL)
   add_executable(alloc_failure_tests alloc_failure_tests.cpp)

@@ -5085,6 +5085,9 @@ array quantized_matmul(
   }
   std::vector<array> inputs;
   if (qmode == QuantizationMode::Affine) {
+    // On the caller's stream: a cast on the thread's default stream is a
+    // second GPU stream whenever the caller passed its own (mlx-swift's
+    // Stream.gpu), and every cast then crosses streams through fences.
     inputs = {
         astype(x, dtype, s),
         w,
@@ -5241,6 +5244,12 @@ array qqmm(
   // validate inputs
   validate_qqmm_inputs(
       x, w, scales_w, group_size, bits, global_scale_x, global_scale_w, qmode);
+  // The CPU kernel has no global scale input. Refuse rather than ignore it.
+  if ((global_scale_x.has_value() || global_scale_w.has_value()) &&
+      stream.device != Device::gpu) {
+    throw std::invalid_argument(
+        "[qqmm] Global scale is only supported on the GPU.");
+  }
   // validate and extract shapes
   auto [w_inner_dims, w_outer_dims] =
       extract_qqmm_dims(x, w, scales_w, group_size, bits);

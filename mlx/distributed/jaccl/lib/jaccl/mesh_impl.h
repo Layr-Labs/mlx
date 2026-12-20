@@ -2,9 +2,12 @@
 
 #pragma once
 
+#include <atomic>
+#include <exception>
 #include <memory>
 #include <span>
 
+#include "jaccl/progress_guard.h"
 #include "jaccl/rdma.h"
 
 constexpr int MESH_MAX_PEERS = 8;
@@ -21,16 +24,26 @@ class MeshImpl {
       int size,
       std::vector<Connection>& conns,
       std::vector<SharedBuffer>& buffers,
-      std::vector<SharedBuffer>& scatter_buffers)
+      std::vector<SharedBuffer>& scatter_buffers,
+      std::shared_ptr<std::atomic<bool>> failed =
+          std::make_shared<std::atomic<bool>>(false))
       : rank_(rank),
         size_(size),
         connections_(conns),
         buffers_(buffers),
         scatter_buffers_(scatter_buffers),
-        staging_mem_(
-            std::make_unique<char[]>(MESH_PIPELINE * MAX_BUFFER_SIZE)) {}
+        staging_mem_(std::make_unique<char[]>(MESH_PIPELINE * MAX_BUFFER_SIZE)),
+        failed_(std::move(failed)) {}
 
   MeshImpl() : rank_(0), size_(1) {}
+
+  void begin_startup_wait_budget(int64_t timeout_ms) {
+    wait_budget_->begin(timeout_ms, *failed_);
+  }
+
+  void end_startup_wait_budget() {
+    wait_budget_->end(*failed_);
+  }
 
   template <typename T, typename ReduceOp>
   void all_reduce(const T* in, T* out, int64_t size, ReduceOp reduce_op) {
@@ -42,9 +55,14 @@ class MeshImpl {
     // Our own data is copied to a staging buffer to ensure we can reduce it in
     // the output when needed.
 
+    Call call(*this, "mesh all_reduce");
     auto [sz, buffer_size] = buffer_size_from_message(size * sizeof(T));
     int64_t N = buffer_size / sizeof(T);
-    constexpr int PIPELINE = 2;
+    // Frames in flight per peer (staging holds this many; NUM_BUFFERS >= it).
+    constexpr int PIPELINE = MESH_PIPELINE;
+    static_assert(
+        MESH_PIPELINE <= NUM_BUFFERS,
+        "mesh pipeline exceeds registered buffers");
     constexpr int WC_NUM = PIPELINE * MESH_MAX_PEERS * 2;
     int64_t total = static_cast<int64_t>(size);
     int num_peers = size_ - 1;
@@ -74,10 +92,7 @@ class MeshImpl {
       int64_t elems = std::min(N, total - read_offset);
       std::copy(
           in + read_offset, in + read_offset + elems, local_staging(buff));
-      std::copy(
-          in + read_offset,
-          in + read_offset + elems,
-          send_buffer(sz, buff).begin<T>());
+      send_buffer(sz, buff).stage_send(in + read_offset, elems);
       recv_end[rank_]++;
       post_send_all(sz, buff);
 
@@ -101,6 +116,7 @@ class MeshImpl {
       // receives.
       ibv_wc wc[WC_NUM];
       int n = poll(connections_, WC_NUM, wc);
+      call.check(wc, n);
       for (int i = 0; i < n; i++) {
         int work_type = wc[i].wr_id >> 16;
         int buff = (wc[i].wr_id >> 8) & 0xff;
@@ -112,10 +128,7 @@ class MeshImpl {
           completed_send_count[buff]++;
           if (completed_send_count[buff] == num_peers) {
             int64_t elems = std::min(N, total - read_offset);
-            std::copy(
-                in + read_offset,
-                in + read_offset + elems,
-                send_buffer(sz, buff).begin<T>());
+            send_buffer(sz, buff).stage_send(in + read_offset, elems);
             post_send_all(sz, buff);
 
             completed_send_count[buff] = 0;
@@ -198,6 +211,7 @@ class MeshImpl {
     while (in_flight > 0) {
       ibv_wc wc[WC_NUM];
       int n = poll(connections_, WC_NUM, wc);
+      call.check(wc, n);
       in_flight -= n;
     }
   }
@@ -207,6 +221,8 @@ class MeshImpl {
       char* out_ptr,
       int64_t n_bytes,
       int64_t stride) {
+    Call call(*this, "mesh all_gather");
+
     // Copy our data to the appropriate place. Skip when in place (the scatter
     // gather all reduce passes our own reduced shard which already lives at
     // out_ptr + rank_ * stride).
@@ -233,10 +249,8 @@ class MeshImpl {
     int buff = 0;
     while (read_offset < total && buff < PIPELINE) {
       post_recv_all(sz, buff);
-      std::copy(
-          our_data + read_offset,
-          our_data + std::min(read_offset + N, total),
-          send_buffer(sz, buff).begin<char>());
+      send_buffer(sz, buff).stage_send(
+          our_data + read_offset, std::min(N, total - read_offset));
       post_send_all(sz, buff);
 
       buff++;
@@ -250,6 +264,7 @@ class MeshImpl {
     while (in_flight > 0) {
       ibv_wc wc[WC_NUM];
       int n = poll(connections_, WC_NUM, wc);
+      call.check(wc, n);
       for (int i = 0; i < n; i++) {
         int work_type = wc[i].wr_id >> 16;
         int buff = (wc[i].wr_id >> 8) & 0xff;
@@ -261,10 +276,8 @@ class MeshImpl {
         if (work_type == SEND_WR && read_offset < total) {
           completed_send_count[buff]++;
           if (completed_send_count[buff] == num_peers) {
-            std::copy(
-                our_data + read_offset,
-                our_data + std::min(read_offset + N, total),
-                send_buffer(sz, buff).begin<char>());
+            send_buffer(sz, buff).stage_send(
+                our_data + read_offset, std::min(N, total - read_offset));
             post_send_all(sz, buff);
 
             completed_send_count[buff] = 0;
@@ -290,6 +303,90 @@ class MeshImpl {
     }
   }
 
+  // Two ranks: send n_bytes from in_ptr while the peer's n_bytes land in
+  // out_ptr, with no self copy. Frame j goes out when ready(end of frame j)
+  // tells that its bytes are final. ready is polled between completions, so
+  // the receives are posted again in time. arrived(end) runs when
+  // out_ptr[0, end) is filled. The last frame uses the smallest buffer that
+  // holds it. Both ranks size each frame from n_bytes.
+  void exchange(
+      const char* in_ptr,
+      char* out_ptr,
+      int64_t n_bytes,
+      const std::function<bool(size_t)>& ready,
+      const std::function<void(size_t)>& arrived) {
+    if (size_ != 2 || n_bytes <= 0) {
+      throw std::invalid_argument(
+          "[jaccl] An exchange needs two ranks and a nonempty message.");
+    }
+    Call call(*this, "mesh exchange");
+    const int peer = 1 - rank_;
+    const int top = buffer_size_from_message(MAX_BUFFER_SIZE).first;
+    const int64_t N = int64_t(FRAME_SIZE) << top;
+    const int64_t frames = (n_bytes + N - 1) / N;
+    auto length = [&](int64_t j) { return std::min(N, n_bytes - j * N); };
+    auto size_class = [&](int64_t j) {
+      int sz = 0;
+      while (sz < top && (int64_t(FRAME_SIZE) << sz) < length(j)) {
+        sz++;
+      }
+      return sz;
+    };
+    constexpr int PIPELINE = MESH_PIPELINE;
+    constexpr int WC_NUM = 2 * PIPELINE;
+
+    int64_t recv_posted = 0;
+    int64_t received = 0;
+    int64_t sent = 0;
+    int64_t send_done = 0;
+    bool send_busy[PIPELINE] = {};
+    auto post_recv = [&]() {
+      recv_from(size_class(recv_posted), peer, int(recv_posted % PIPELINE));
+      recv_posted++;
+    };
+    auto post_ready_sends = [&]() {
+      while (sent < frames && !send_busy[sent % PIPELINE] &&
+             ready(size_t(sent * N + length(sent)))) {
+        int buff = int(sent % PIPELINE);
+        int sz = size_class(sent);
+        send_buffer(sz, buff).stage_send(in_ptr + sent * N, length(sent));
+        send_to(sz, peer, buff);
+        send_busy[buff] = true;
+        sent++;
+      }
+    };
+
+    while (recv_posted < std::min<int64_t>(PIPELINE, frames)) {
+      post_recv();
+    }
+    post_ready_sends();
+    while (received < frames || send_done < frames) {
+      ibv_wc wc[WC_NUM];
+      int n = connections_[peer].poll(WC_NUM, wc);
+      call.check(wc, n);
+      for (int i = 0; i < n; i++) {
+        int work_type = wc[i].wr_id >> 16;
+        int buff = (wc[i].wr_id >> 8) & 0xff;
+        if (work_type == SEND_WR) {
+          send_busy[buff] = false;
+          send_done++;
+        } else {
+          // Receives complete in the order they were posted.
+          std::memcpy(
+              out_ptr + received * N,
+              recv_buffer(size_class(received), buff, peer).begin<char>(),
+              length(received));
+          received++;
+          if (recv_posted < frames) {
+            post_recv();
+          }
+          arrived(size_t(std::min(n_bytes, received * N)));
+        }
+      }
+      post_ready_sends();
+    }
+  }
+
   template <typename T, typename ReduceOp>
   void sum_scatter(
       const T* in,
@@ -310,6 +407,7 @@ class MeshImpl {
     // we use the dedicated scatter buffers: per (sz, buff) tile there are size_
     // send slots (slot p -> peer p) and size_ recv slots (slot p <- peer p).
 
+    Call call(*this, "mesh sum_scatter");
     const T* our_chunk = in + static_cast<int64_t>(rank_) * stride;
 
     auto [sz, buffer_size] = buffer_size_from_message(count * sizeof(T));
@@ -340,8 +438,7 @@ class MeshImpl {
           continue;
         }
         const T* src = in + static_cast<int64_t>(p) * stride + read_offset;
-        std::copy(
-            src, src + elems, scatter_send_buffer(sz, buff, p).begin<T>());
+        scatter_send_buffer(sz, buff, p).stage_send(src, elems);
       }
       scatter_post_send_all(sz, buff);
 
@@ -356,6 +453,7 @@ class MeshImpl {
     while (in_flight > 0) {
       ibv_wc wc[WC_NUM];
       int n = poll(connections_, WC_NUM, wc);
+      call.check(wc, n);
       for (int i = 0; i < n; i++) {
         int work_type = wc[i].wr_id >> 16;
         int buff = (wc[i].wr_id >> 8) & 0xff;
@@ -375,10 +473,7 @@ class MeshImpl {
               }
               const T* src =
                   in + static_cast<int64_t>(p) * stride + read_offset;
-              std::copy(
-                  src,
-                  src + elems,
-                  scatter_send_buffer(sz, buff, p).begin<T>());
+              scatter_send_buffer(sz, buff, p).stage_send(src, elems);
             }
             scatter_post_send_all(sz, buff);
 
@@ -456,6 +551,7 @@ class MeshImpl {
   }
 
   void send(const char* in_ptr, int64_t n_bytes, int dst) {
+    Call call(*this, "mesh send");
     constexpr int PIPELINE = 2;
     constexpr int WC_NUM = PIPELINE;
     auto [sz, N] = buffer_size_from_message(n_bytes);
@@ -466,10 +562,8 @@ class MeshImpl {
     // Prefill the pipeline
     int buff = 0;
     while (read_offset < n_bytes && buff < PIPELINE) {
-      std::copy(
-          in_ptr + read_offset,
-          in_ptr + std::min(read_offset + N, n_bytes),
-          send_buffer(sz, buff).begin<char>());
+      send_buffer(sz, buff).stage_send(
+          in_ptr + read_offset, std::min(N, n_bytes - read_offset));
       send_to(sz, dst, buff);
 
       buff++;
@@ -485,6 +579,7 @@ class MeshImpl {
       // and send them.
       ibv_wc wc[WC_NUM];
       int n = connections_[dst].poll(WC_NUM, wc);
+      call.check(wc, n);
       for (int i = 0; i < n; i++) {
         int buff = (wc[i].wr_id >> 8) & 0xff;
         int rank = wc[i].wr_id & 0xff;
@@ -492,10 +587,8 @@ class MeshImpl {
         in_flight--;
 
         if (read_offset < n_bytes) {
-          std::copy(
-              in_ptr + read_offset,
-              in_ptr + std::min(read_offset + N, n_bytes),
-              send_buffer(sz, buff).begin<char>());
+          send_buffer(sz, buff).stage_send(
+              in_ptr + read_offset, std::min(N, n_bytes - read_offset));
           send_to(sz, dst, buff);
 
           read_offset += N;
@@ -506,6 +599,7 @@ class MeshImpl {
   }
 
   void recv(char* out_ptr, int64_t n_bytes, int src) {
+    Call call(*this, "mesh recv");
     constexpr int PIPELINE = 2;
     constexpr int WC_NUM = PIPELINE;
     auto [sz, N] = buffer_size_from_message(n_bytes);
@@ -530,6 +624,7 @@ class MeshImpl {
       // data to fetch post another recv.
       ibv_wc wc[WC_NUM];
       int n = connections_[src].poll(WC_NUM, wc);
+      call.check(wc, n);
       for (int i = 0; i < n; i++) {
         int buff = (wc[i].wr_id >> 8) & 0xff;
         int rank = wc[i].wr_id & 0xff;
@@ -553,6 +648,48 @@ class MeshImpl {
   }
 
  private:
+  // One call into the group. It refuses a closed group, and it closes the
+  // group when the call ends with an exception. Unless the failure action is
+  // Throw, it then leaves the process through teardown_exit().
+  class Call : public ProgressGuard {
+   public:
+    Call(MeshImpl& mesh, const char* op)
+        : ProgressGuard(op, *mesh.failed_, mesh.wait_budget_.get()),
+          mesh_(mesh),
+          exceptions_(std::uncaught_exceptions()) {
+      require_open(*mesh.failed_);
+    }
+
+    ~Call() {
+      if (std::uncaught_exceptions() > exceptions_) {
+        mesh_.close();
+        if (failure_action() == FailureAction::TeardownExit) {
+          teardown_exit(
+              failure().empty() ? "[jaccl] A mesh call failed with an error."
+                                : failure().c_str());
+        }
+      }
+    }
+
+   private:
+    MeshImpl& mesh_;
+    int exceptions_;
+  };
+
+  // Cancel the posted work and unpin the buffers.
+  void close() {
+    failed_->store(true);
+    for (auto& c : connections_) {
+      c.release();
+    }
+    for (auto& b : buffers_) {
+      b.deregister();
+    }
+    for (auto& b : scatter_buffers_) {
+      b.deregister();
+    }
+  }
+
   void send_to(int sz, int rank, int buff) {
     connections_[rank].post_send(
         send_buffer(sz, buff), SEND_WR << 16 | buff << 8 | rank);
@@ -640,6 +777,12 @@ class MeshImpl {
   std::span<SharedBuffer> buffers_;
   std::span<SharedBuffer> scatter_buffers_;
   std::unique_ptr<char[]> staging_mem_;
+  std::unique_ptr<StartupWaitBudget> wait_budget_ =
+      std::make_unique<StartupWaitBudget>();
+  // Shared by the wires of one group, so that a failure on one wire stops the
+  // others and closes the group for every later call.
+  std::shared_ptr<std::atomic<bool>> failed_ =
+      std::make_shared<std::atomic<bool>>(false);
 };
 
 } // namespace jaccl

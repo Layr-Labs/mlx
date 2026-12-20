@@ -164,6 +164,16 @@ class TestReduce(mlx_tests.MLXTestCase):
         self.assertTrue(np.all(z == y))
 
     def test_zero_size(self):
+        for op in ["all", "any"]:
+            for shape, axis in [((0,), None), ((0, 3), 0), ((3, 0), 1), ((0, 3), 1)]:
+                with self.subTest(op=op, shape=shape, axis=axis):
+                    a_np = np.zeros(shape, dtype=np.bool_)
+                    expected = getattr(np, op)(a_np, axis=axis)
+                    actual = getattr(mx, op)(mx.array(a_np), axis=axis)
+                    mx.eval(actual)
+                    self.assertEqual(actual.shape, expected.shape)
+                    self.assertEqual(actual.tolist(), expected.tolist())
+
         # max and min have no identity, so they are only undefined when an axis
         # being reduced is itself empty. An array that is empty because of some
         # other axis reduces into an empty result.
@@ -397,6 +407,16 @@ class TestReduce(mlx_tests.MLXTestCase):
 
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_init_reduce_large_output(self):
+        # The output is 4 GiB. The macOS runners of the fork CI have a 3.5 GiB
+        # Metal buffer limit and 7 GB of memory, so skip where it cannot fit.
+        size = 4 * 2**30
+        info = mx.device_info(mx.gpu)
+        if mx.default_device() == mx.gpu:
+            fits = info["max_buffer_length"] >= size
+        else:
+            fits = info["memory_size"] >= 4 * size
+        if not fits:
+            self.skipTest("the 4 GiB output does not fit on this device")
         out = mx.all(mx.zeros((0, 4, 2**30), dtype=mx.bool_), axis=0)
         mx.eval(out)
         self.assertTrue(mx.all(out).item())

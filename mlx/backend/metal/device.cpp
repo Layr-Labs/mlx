@@ -1,5 +1,7 @@
 // Copyright © 2023-2024 Apple Inc.
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <functional>
 #include <sstream>
@@ -15,6 +17,7 @@
 #define CA_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
 
+#include "mlx/backend/common/command_buffer_limits.h"
 #include "mlx/backend/common/utils.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/event.h"
@@ -399,7 +402,7 @@ void CommandEncoder::set_input_array(
     const array& a,
     int idx,
     int64_t offset /* = 0 */) {
-  if (all_inputs_.insert(a.buffer().ptr()).second) {
+  if (all_inputs_.insert(a.buffer().ptr())) {
     buffer_sizes_ += a.data_size();
   }
 #ifndef NDEBUG
@@ -410,8 +413,7 @@ void CommandEncoder::set_input_array(
 
   auto r_buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
   next_inputs_.insert(r_buf);
-  needs_barrier_ =
-      needs_barrier_ | (prev_outputs_.find(r_buf) != prev_outputs_.end());
+  needs_barrier_ = needs_barrier_ | prev_outputs_.contains(r_buf);
   auto a_buf = static_cast<const MTL::Buffer*>(a.buffer().ptr());
   get_command_encoder()->setBuffer(a_buf, a.offset() + offset, idx);
 }
@@ -438,8 +440,7 @@ void CommandEncoder::register_output_array(const array& a) {
     concurrent_outputs_.insert(buf);
   } else {
     next_outputs_.insert(buf);
-    needs_barrier_ =
-        needs_barrier_ | (prev_inputs_.find(buf) != prev_inputs_.end());
+    needs_barrier_ = needs_barrier_ | prev_inputs_.contains(buf);
   }
 }
 
@@ -458,7 +459,7 @@ void CommandEncoder::maybeInsertBarrier() {
   if (needs_barrier_) {
     get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
     needs_barrier_ = false;
-    // Preserve the hash tables' buckets for reuse across barrier epochs.
+    // Keep the sets' memory for reuse across barrier epochs.
     prev_inputs_.swap(next_inputs_);
     prev_outputs_.swap(next_outputs_);
   } else {
@@ -516,7 +517,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   struct Done {
     NS::SharedPtr<MTL::Fence> fence;
     std::vector<array> temporaries;
-    SmallUnorderedSet<const void*> all_outputs;
+    BufferSet all_outputs;
     // Fences waited on, kept until completion so they are not released early.
     SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
   };
@@ -544,7 +545,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     // A spin wait must start after all earlier encoders, as it might block
     // earlier operations to be finished.
     // See https://github.com/ml-explore/mlx/pull/4689
-    if (wait_in_flight_) {
+    if (wait_in_flight_ || wait_all_pending_) {
       for (auto& [_, fence] : prev_ce_outputs_) {
         if (fence != fence_) {
           done->waiting_on.insert(fence);
@@ -562,12 +563,13 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   encoder_->updateFence(fence_.get());
   done->fence = std::move(fence_);
   done->temporaries = std::move(temporaries_);
-  done->all_outputs = std::move(all_outputs_);
+  done->all_outputs.swap(all_outputs_);
 
   encoder_->endEncoding();
   encoder_.reset();
   wait_in_flight_ = false;
   needs_barrier_ = false;
+  wait_all_pending_ = false;
   concurrent_ = false;
   prev_inputs_.clear();
   next_inputs_.clear();
@@ -575,6 +577,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   next_outputs_.clear();
   concurrent_outputs_.clear();
   all_inputs_.clear();
+  all_outputs_.clear();
 #ifndef NDEBUG
   registered_data_ptrs_.clear();
 #endif
@@ -595,10 +598,44 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
   buffer_->encodeWait(mtl_event, value);
 }
 
+namespace {
+// Per-thread commit limits; zero selects the device default.
+thread_local int thread_max_ops_per_buffer = 0;
+thread_local int thread_max_mb_per_buffer = 0;
+// Per-thread steel quantized-matmul output tile (32, 64, 6432, 3264 or 6464);
+// zero selects MLX_QMM_STEEL_TILE (see `qmm` in quantized.cpp).
+thread_local int thread_qmm_steel_tile_override = 0;
+
+void set_thread_command_buffer_limits(
+    int max_ops,
+    int max_mb,
+    int* previous_ops,
+    int* previous_mb) {
+  if (previous_ops != nullptr) {
+    *previous_ops = thread_max_ops_per_buffer;
+  }
+  if (previous_mb != nullptr) {
+    *previous_mb = thread_max_mb_per_buffer;
+  }
+  thread_max_ops_per_buffer = std::max(0, max_ops);
+  thread_max_mb_per_buffer = std::max(0, max_mb);
+}
+} // namespace
+
+int thread_qmm_steel_tile() {
+  return thread_qmm_steel_tile_override;
+}
+
+std::tuple<int, int> Device::get_max_ops_mb_per_buffer() const {
+  return std::make_tuple(
+      thread_max_ops_per_buffer > 0 ? thread_max_ops_per_buffer
+                                    : env::max_ops_per_buffer(max_ops_per_buffer_),
+      thread_max_mb_per_buffer > 0 ? thread_max_mb_per_buffer
+                                   : env::max_mb_per_buffer(max_mb_per_buffer_));
+}
+
 bool CommandEncoder::needs_commit() const {
-  auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
-  max_ops = env::max_ops_per_buffer(max_ops);
-  max_mb = env::max_mb_per_buffer(max_mb);
+  auto [max_ops, max_mb] = device_.get_max_ops_mb_per_buffer();
   return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
 }
 
@@ -614,6 +651,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
   }
   struct Done {
     Error* error;
+    std::vector<std::shared_ptr<void>> retained;
     std::vector<Event> wait_events;
     std::vector<std::tuple<Event, uint64_t>> signal_events;
     std::function<void()> completion;
@@ -622,11 +660,12 @@ void CommandEncoder::commit(std::function<void()> completion) {
   // done captured, std::function keeps the handler inline.
   auto done = std::make_shared<Done>(&error_);
   buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
-    auto& [error, wait_events, signal_events, completion] = *done;
+    auto& [error, retained, wait_events, signal_events, completion] = *done;
     auto& error_ = *error;
     if (completion) {
       completion();
     }
+    retained.clear();
     // If any of the waited event has error in it, poison the encoder.
     for (auto& event : wait_events) {
       if (error_.store_if_valid(event.load_error())) {
@@ -660,10 +699,14 @@ void CommandEncoder::commit(std::function<void()> completion) {
   done->wait_events = std::move(wait_events_);
   done->signal_events = std::move(signal_events_);
   done->completion = std::move(completion);
+  done->retained = std::move(retained_);
   buffer_->commit();
   buffer_ = std::move(next);
   buffer_ops_ = 0;
   buffer_sizes_ = 0;
+  // The moved-from vector is valid but unspecified: reset it explicitly.
+  retained_ = {};
+  retained_.reserve(256);
 }
 
 void CommandEncoder::synchronize() {
@@ -729,6 +772,54 @@ MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
 Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
   auto pool = new_scoped_memory_pool();
   default_library_ = NS::TransferPtr(load_default_library(device_.get()));
+
+  const char* expert_option = std::getenv("MLX_GATHER_QMM_EXPERT_SLICES");
+  std::string expert_qmm_env = expert_option ? expert_option : "";
+  std::transform(
+      expert_qmm_env.begin(),
+      expert_qmm_env.end(),
+      expert_qmm_env.begin(),
+      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  gemma4_expert_qmm_requested_ = expert_qmm_env == "1" ||
+      expert_qmm_env == "true" || expert_qmm_env == "on" ||
+      expert_qmm_env == "yes" || expert_qmm_env == "trust";
+  // "trust" additionally skips the descriptor-retract readback: the caller
+  // asserts its sorted-indices contract is machine-guaranteed (the Swift
+  // SwitchGLU path sorts on-device), so the host never drains the stream to
+  // observe a retracted build. Under trust, a genuinely mis-sorted input
+  // produces undefined tile output instead of the legacy fallback.
+  gemma4_expert_qmm_trust_sorted_ = expert_qmm_env == "trust";
+
+  constexpr const char* descriptor_kernel =
+      "build_gemma4_sorted_expert_tiles_bm32";
+  constexpr const char* descriptor_kernel_e256 =
+      "build_sorted_expert_tiles_bm32_e256";
+  constexpr const char* tile_kernel =
+      "affine_gather_qmm_gemma4_expert_tiles_bfloat16_t_gs_64_b_4_"
+      "alN_true_bm_32_bn_32_bk_32";
+  auto has_default_function = [this](const char* name) {
+    auto ns_name = NS::String::string(name, NS::ASCIIStringEncoding);
+    auto function = NS::TransferPtr(default_library_->newFunction(ns_name));
+    return function.get() != nullptr;
+  };
+  // All expert-tile symbols ship from one source-matched metallib
+  // (scripts/fetch-metallib.sh completeness contract), so availability is
+  // all-or-nothing: a metallib missing any of them predates this revision
+  // and must fail the whole route closed.
+  gemma4_expert_qmm_aot_available_ = has_default_function(descriptor_kernel) &&
+      has_default_function(descriptor_kernel_e256) &&
+      has_default_function(tile_kernel);
+  if (gemma4_expert_qmm_requested_ && gemma4_expert_qmm_aot_available_) {
+    try {
+      // Resolve the pipelines once so missing or incompatible packaged AOT
+      // assets fail closed before an inference command encoder is touched.
+      get_kernel(descriptor_kernel);
+      get_kernel(descriptor_kernel_e256);
+      get_kernel(tile_kernel);
+    } catch (...) {
+      gemma4_expert_qmm_aot_available_ = false;
+    }
+  }
   arch_ = metal_gpu_arch();
   if (arch_.empty()) {
     arch_ = std::string(device_->architecture()->name()->utf8String());
@@ -1150,3 +1241,90 @@ int gpu_core_count() {
 }
 
 } // namespace mlx::core::metal
+
+#if defined(__APPLE__)
+namespace {
+void gemma4_expert_qmm_diagnostics_snapshot(
+    mlx_metal_gemma4_expert_qmm_diagnostics* diagnostics,
+    bool disarm) {
+  if (diagnostics == nullptr) {
+    return;
+  }
+  *diagnostics = {};
+  try {
+    auto& d = mlx::core::metal::device(mlx::core::Device::gpu);
+    const auto counters = disarm
+        ? d.gemma4_expert_qmm_counter_snapshot_and_disarm()
+        : d.gemma4_expert_qmm_counter_snapshot();
+    diagnostics->requested = d.gemma4_expert_qmm_requested();
+    diagnostics->aot_available = d.gemma4_expert_qmm_aot_available();
+    diagnostics->nax_available = mlx::core::metal::is_nax_available();
+    diagnostics->armed = counters.armed;
+    diagnostics->attempts = counters.attempts();
+    diagnostics->hits = counters.hits;
+    diagnostics->fallback_nax = counters.fallback_nax;
+    diagnostics->fallback_outer_route = counters.fallback_outer_route;
+    diagnostics->fallback_quantization = counters.fallback_quantization;
+    diagnostics->fallback_topology = counters.fallback_topology;
+    diagnostics->fallback_assignment_count = counters.fallback_assignment_count;
+    diagnostics->fallback_geometry = counters.fallback_geometry;
+    diagnostics->fallback_metallib_unavailable =
+        counters.fallback_metallib_unavailable;
+    diagnostics->fallback_sortedness_retracted =
+        counters.fallback_sortedness_retracted;
+  } catch (...) {
+    // Diagnostics are optional. A missing Metal device must remain observable
+    // as an all-zero snapshot rather than escaping an exception through C ABI.
+  }
+}
+} // namespace
+
+extern "C" void mlx_metal_set_thread_command_buffer_limits(
+    int max_ops,
+    int max_mb,
+    int* previous_ops,
+    int* previous_mb) {
+  mlx::core::metal::set_thread_command_buffer_limits(
+      max_ops, max_mb, previous_ops, previous_mb);
+}
+
+extern "C" void mlx_metal_set_thread_qmm_steel_tile(
+    int tile,
+    int* previous_tile) {
+  if (previous_tile != nullptr) {
+    *previous_tile = mlx::core::metal::thread_qmm_steel_tile_override;
+  }
+  mlx::core::metal::thread_qmm_steel_tile_override =
+      (tile == 32 || tile == 64 || tile == 6432 || tile == 3264 || tile == 6464)
+      ? tile
+      : 0;
+}
+
+extern "C" void mlx_metal_gemma4_expert_qmm_diagnostics_snapshot(
+    mlx_metal_gemma4_expert_qmm_diagnostics* diagnostics) {
+  gemma4_expert_qmm_diagnostics_snapshot(diagnostics, false);
+}
+
+extern "C" void mlx_metal_gemma4_expert_qmm_diagnostics_reset(void) {
+  try {
+    mlx::core::metal::device(mlx::core::Device::gpu)
+        .reset_gemma4_expert_qmm_counters();
+  } catch (...) {
+    // Reset is best-effort on hosts without an accessible Metal device.
+  }
+}
+
+extern "C" void mlx_metal_gemma4_expert_qmm_diagnostics_clear_and_arm(void) {
+  try {
+    mlx::core::metal::device(mlx::core::Device::gpu)
+        .clear_and_arm_gemma4_expert_qmm_counters();
+  } catch (...) {
+    // Arming is best-effort on hosts without an accessible Metal device.
+  }
+}
+
+extern "C" void mlx_metal_gemma4_expert_qmm_diagnostics_snapshot_and_disarm(
+    mlx_metal_gemma4_expert_qmm_diagnostics* diagnostics) {
+  gemma4_expert_qmm_diagnostics_snapshot(diagnostics, true);
+}
+#endif

@@ -269,3 +269,13 @@ instantiate_quantized_all_quants_no_global_scale(float)
 instantiate_quantized_all_quants_no_global_scale(float16_t)
 instantiate_quantized_all_quants_no_global_scale(bfloat16_t)
 // clang-format on
+
+instantiate_simple(gather_qmv_fast_tail, float, mxfp4, 32, 4, 0)
+instantiate_kernel(
+    "mxfp4_gather_qmm_rhs_float_gs_32_b_4_hgs_0_t_1_bm_32_bn_32_bk_32_wm_2_wn_2",
+    fp_gather_qmm_rhs, float, 32, 4, false, true, 32, 32, 32, 2, 2)
+
+instantiate_simple(gather_qmv_fast_tail, bfloat16_t, mxfp4, 32, 4, 0)
+instantiate_kernel(
+    "mxfp4_gather_qmm_rhs_bfloat16_t_gs_32_b_4_hgs_0_t_1_bm_32_bn_32_bk_32_wm_2_wn_2",
+    fp_gather_qmm_rhs, bfloat16_t, 32, 4, false, true, 32, 32, 32, 2, 2)

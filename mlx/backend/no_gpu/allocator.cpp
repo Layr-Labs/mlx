@@ -41,6 +41,11 @@ class CommonAllocator : public Allocator {
   virtual void free(Buffer buffer) override;
   virtual size_t size(Buffer buffer) const override;
 
+  MemorySnapshot get_memory_snapshot() const {
+    std::lock_guard lock(mutex_);
+    return {active_memory_, buffer_cache_.cache_size(), peak_memory_};
+  }
+
   size_t get_active_memory() const {
     std::unique_lock lk(mutex_);
     return active_memory_;
@@ -197,6 +202,21 @@ void move_to_device_memory(Buffer, StreamOrDevice s) {}
 
 } // namespace allocator
 
+AllocationFootprintPolicy get_allocation_footprint_policy() noexcept {
+  return {1, 0, 0, 0, 4096};
+}
+
+size_t get_allocation_size_upper_bound(size_t size) {
+  size_t result;
+  if (!get_allocation_footprint_policy().upper_bound(size, result)) {
+    throw std::overflow_error("allocation footprint overflow");
+  }
+  return result;
+}
+
+MemorySnapshot get_memory_snapshot() {
+  return allocator::common_allocator().get_memory_snapshot();
+}
 size_t get_active_memory() {
   return allocator::common_allocator().get_active_memory();
 }
@@ -206,6 +226,15 @@ size_t get_peak_memory() {
 void reset_peak_memory() {
   return allocator::common_allocator().reset_peak_memory();
 }
+void install_process_allocation_cap(size_t) {
+  throw std::runtime_error(
+      "process allocation cap unsupported on this backend");
+}
+ProcessAllocationCapSnapshot get_process_allocation_cap_snapshot() {
+  throw std::runtime_error(
+      "process allocation cap unsupported on this backend");
+}
+
 size_t set_memory_limit(size_t limit) {
   return allocator::common_allocator().set_memory_limit(limit);
 }
@@ -215,6 +244,12 @@ size_t get_memory_limit() {
 
 size_t get_cache_memory() {
   return allocator::common_allocator().get_cache_memory();
+}
+size_t get_num_resources() {
+  return 0;
+}
+size_t get_resource_limit() {
+  return 0;
 }
 size_t set_cache_limit(size_t limit) {
   return allocator::common_allocator().set_cache_limit(limit);

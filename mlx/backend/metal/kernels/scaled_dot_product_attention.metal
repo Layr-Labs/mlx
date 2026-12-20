@@ -27,7 +27,7 @@ instantiate_kernel(
 // SDPA vector instantiations
 #define instantiate_sdpa_vector_aggregation(type, value_dim) \
   instantiate_kernel(                                        \
-      "sdpa_vector_2pass_2_" #type "_" #value_dim,           \
+      "sdpa_vector_2pass_fp32partials_2_" #type "_" #value_dim,           \
       sdpa_vector_2pass_2,                                   \
       type,                                                  \
       value_dim)
@@ -40,7 +40,7 @@ instantiate_kernel(
       qk_dim,                                                  \
       value_dim)                                               \
   instantiate_kernel(                                          \
-      "sdpa_vector_2pass_1_" #type "_" #qk_dim "_" #value_dim, \
+      "sdpa_vector_2pass_fp32partials_1_" #type "_" #qk_dim "_" #value_dim, \
       sdpa_vector_2pass_1,                                     \
       type,                                                    \
       qk_dim,                                                  \
@@ -48,7 +48,7 @@ instantiate_kernel(
 
 #define instantiate_sdpa_vector_gqa(type, qk_dim, value_dim, g, hpt)      \
   instantiate_kernel(                                                     \
-      "sdpa_vector_2pass_1_gqa_" #g "_" #type "_" #qk_dim "_" #value_dim, \
+      "sdpa_vector_2pass_fp32partials_1_gqa_" #g "_" #type "_" #qk_dim "_" #value_dim, \
       sdpa_vector_2pass_1_gqa,                                            \
       type,                                                               \
       qk_dim,                                                             \
@@ -82,7 +82,7 @@ instantiate_sdpa_vector_heads(float16_t)
 
 #define instantiate_sdpa_vector_tk1(type, dim)                     \
   instantiate_kernel(                                              \
-      "sdpa_vector_2pass_1_" #type "_" #dim "_" #dim "_tk1",      \
+      "sdpa_vector_2pass_fp32partials_1_" #type "_" #dim "_" #dim "_tk1", \
       sdpa_vector_2pass_1,                                         \
       type,                                                        \
       dim,                                                         \

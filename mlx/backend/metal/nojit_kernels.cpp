@@ -375,6 +375,10 @@ MTL::ComputePipelineState* get_quantized_kernel(
   return d.get_kernel(kernel_name);
 }
 
+bool kernels_jit_compiled() {
+  return false;
+}
+
 MTL::ComputePipelineState* get_gather_qmm_kernel(
     metal::Device& d,
     const std::string& kernel_name,
@@ -472,8 +476,14 @@ MTL::ComputePipelineState* get_qmm_nax_kernel(
     metal::Device& d,
     const std::string& kernel_name,
     const std::string&,
-    const std::string&) {
-  return d.get_kernel(kernel_name);
+    const std::string&,
+    const std::string& hash_name,
+    const metal::MTLFCList& func_consts) {
+  if (func_consts.empty()) {
+    return d.get_kernel(kernel_name);
+  }
+  return d.get_kernel(
+      kernel_name, hash_name.empty() ? kernel_name : hash_name, func_consts);
 }
 
 MTL::ComputePipelineState* get_gather_qmm_nax_kernel(

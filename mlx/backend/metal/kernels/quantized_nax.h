@@ -9,6 +9,7 @@ using namespace mlx::steel;
 constant bool align_M [[function_constant(200)]];
 constant bool align_N [[function_constant(201)]];
 constant bool align_K [[function_constant(202)]];
+constant bool use_ksplit [[function_constant(203)]];
 
 using namespace metal;
 
@@ -18,7 +19,7 @@ MLX_MTL_CONST int SIMD_SIZE = 32;
 MLX_MTL_CONST int QUAD_SIZE = 4;
 
 template <int bits, int wsize = 8>
-inline constexpr short get_pack_factor() {
+inline constexpr short get_affine_pack_factor() {
   return (bits == 3 || bits == 5) ? 8 : (bits == 6 ? 4 : wsize / bits);
 }
 
@@ -29,7 +30,7 @@ inline constexpr short get_bytes_per_pack() {
 }
 
 template <typename T, typename U, int values_per_thread, int bits>
-inline U load_vector(const device T* x, thread U* x_thread) {
+inline U nax_load_vector(const device T* x, thread U* x_thread) {
   static_assert(
       bits == 1 || bits == 2 || bits == 3 || bits == 4 || bits == 5 ||
           bits == 6 || bits == 8,
@@ -470,7 +471,7 @@ template <
     short tgp_size,
     short group_size,
     short bits>
-struct QuantizedBlockLoader {
+struct AffineQuantizedNAXBlockLoader {
   static_assert(
       BCOLS <= group_size,
       "The group size should be larger than the columns");
@@ -482,7 +483,7 @@ struct QuantizedBlockLoader {
           bits == 6 || bits == 8,
       "Template undefined for bits not in {1, 2, 3, 4, 5, 6, 8}");
 
-  MLX_MTL_CONST short pack_factor = get_pack_factor<bits, 8>();
+  MLX_MTL_CONST short pack_factor = get_affine_pack_factor<bits, 8>();
   MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
   MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
   MLX_MTL_CONST short n_reads =
@@ -503,7 +504,7 @@ struct QuantizedBlockLoader {
   const device T* scales;
   const device T* biases;
 
-  QuantizedBlockLoader(
+  AffineQuantizedNAXBlockLoader(
       const device uint8_t* src_,
       const device T* scales_,
       const device T* biases_,
@@ -598,7 +599,7 @@ template <
     short reduction_dim,
     short tgp_size,
     short bits>
-struct QuantizedBlockLoader<
+struct AffineQuantizedNAXBlockLoader<
     T,
     BROWS,
     BCOLS,
@@ -617,7 +618,7 @@ struct QuantizedBlockLoader<
           bits == 6 || bits == 8,
       "Template undefined for bits not in {1, 2, 3, 4, 5, 6, 8}");
 
-  MLX_MTL_CONST short pack_factor = get_pack_factor<bits, 8>();
+  MLX_MTL_CONST short pack_factor = get_affine_pack_factor<bits, 8>();
   MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
   MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
   MLX_MTL_CONST short n_reads =
@@ -643,7 +644,7 @@ struct QuantizedBlockLoader<
   const device T* scales;
   const device T* biases;
 
-  QuantizedBlockLoader(
+  AffineQuantizedNAXBlockLoader(
       const device uint8_t* src_,
       const device T* scales_,
       const device T* biases_,
@@ -823,10 +824,11 @@ METAL_FUNC void adjust_matrix_offsets(
   y += tid.z * output_stride;
 }
 
-// QuantizedBlockLoader's thread mapping split into two steps: fetch() reads the
-// packed words and the group's scale and bias for one BK step into registers,
-// store() dequantizes them into threadgroup memory. Fetching step k + 1 before
-// the MMAs of step k hides the device reads behind the matrix work.
+// AffineQuantizedNAXBlockLoader's thread mapping split into two steps: fetch()
+// reads the packed words and the group's scale and bias for one BK step into
+// registers, store() dequantizes them into threadgroup memory. Fetching step
+// k + 1 before the MMAs of step k hides the device reads behind the matrix
+// work.
 template <
     typename T,
     short BROWS,
@@ -836,7 +838,7 @@ template <
     short group_size,
     short bits>
 struct QuantizedBlockLoaderStaged {
-  MLX_MTL_CONST short pack_factor = get_pack_factor<bits, 8>();
+  MLX_MTL_CONST short pack_factor = get_affine_pack_factor<bits, 8>();
   MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
   MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
   MLX_MTL_CONST short n_reads = (BCOLS_PACKED * BROWS) / tgp_size;
@@ -911,6 +913,178 @@ struct QuantizedBlockLoaderStaged {
   }
 };
 
+// With M <= SM, qmm_t_nax_staged_impl leaves every simdgroup but the first
+// without rows. Here all simdgroups take the same rows, and simdgroup g takes
+// the 16 columns [16 g, 16 g + 16) of every BK step, so each one issues a
+// quarter of the MMAs. The partial tiles are added in simdgroup order in
+// threadgroup memory at the end (fp32 throughout; only the summation order
+// differs from the staged impl).
+template <
+    typename T,
+    int group_size,
+    int bits,
+    typename U,
+    int BM,
+    int BK,
+    int BN,
+    int SM>
+METAL_FUNC void qmm_t_nax_staged_ksplit_impl(
+    const device uint32_t* w,
+    const device T* scales,
+    const device T* biases,
+    const device T* x,
+    device U* y,
+    threadgroup T* Ws,
+    const constant int& K,
+    const constant int& N,
+    const constant int& M,
+    const int k_end,
+    uint3 tid,
+    uint simd_gid,
+    uint simd_lid) {
+  constexpr int WM = BM / SM;
+  static_assert(WM * 16 == BK, "One 16-column K slice per simdgroup");
+
+  constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+  constexpr int tile_size = BN * BK_padded;
+  constexpr int n_frags = BN / 16;
+  constexpr int frag_elems = BaseNAXFrag::kElemsPerFrag;
+  static_assert(
+      (WM - 1) * n_frags * SIMD_SIZE * frag_elems * sizeof(float) <=
+          2 * tile_size * sizeof(T),
+      "The partial tiles fit the weight buffers");
+
+  using loader_w_t = QuantizedBlockLoaderStaged<
+      T,
+      BN,
+      BK,
+      BK_padded,
+      WM * SIMD_SIZE,
+      group_size,
+      bits>;
+  using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
+
+  const int K_w = K * bytes_per_pack / pack_factor;
+  const int K_g = K / group_size;
+  const int y_row = tid.y * BM;
+  const int y_col = tid.x * BN;
+
+  loader_w_t loader_w(
+      (const device uint8_t*)w + y_col * K_w,
+      scales + y_col * K_g,
+      biases + y_col * K_g,
+      K,
+      simd_gid,
+      simd_lid);
+
+  const int tile_rows = min(BM, M - y_row);
+  const int ks = 16 * int(simd_gid);
+  const short2 sc = BaseNAXFrag::get_coord();
+  const int r0 = min(int(sc.y), tile_rows - 1);
+  const int r1 = min(int(sc.y) + 8, tile_rows - 1);
+  const device T* x0 = x + (y_row + r0) * static_cast<int64_t>(K) + ks + sc.x;
+  const device T* x1 = x + (y_row + r1) * static_cast<int64_t>(K) + ks + sc.x;
+
+  NAXTile<float, 1, BN / 16> Dtile;
+  Dtile.clear();
+
+  loader_w.fetch(0);
+  loader_w.store(Ws);
+  vec<T, 4> a_cur0 = *(const device vec<T, 4>*)x0;
+  vec<T, 4> a_cur1 = *(const device vec<T, 4>*)x1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int k = 0, it = 0; k < k_end; k += BK, it++) {
+    const bool more = k + BK < k_end;
+    if (more) {
+      loader_w.fetch(k + BK);
+    }
+    const int kn = more ? k + BK : k;
+    const vec<T, 4> a_next0 = *(const device vec<T, 4>*)(x0 + kn);
+    const vec<T, 4> a_next1 = *(const device vec<T, 4>*)(x1 + kn);
+    frag_t a;
+    STEEL_PRAGMA_UNROLL
+    for (short c = 0; c < 4; c++) {
+      a[c] = a_cur0[c];
+      a[4 + c] = a_cur1[c];
+    }
+    const threadgroup T* ws =
+        Ws + (it & 1) * tile_size + sc.y * BK_padded + sc.x + ks;
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < BN / 16; j += 2) {
+      const threadgroup T* p0 = ws + (j * 16) * BK_padded;
+      const threadgroup T* p1 = p0 + 16 * BK_padded;
+      frag_t b0;
+      frag_t b1;
+      STEEL_PRAGMA_UNROLL
+      for (short h = 0; h < 2; h++) {
+        const vec<T, 4> u0 =
+            *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BK_padded);
+        const vec<T, 4> u1 =
+            *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BK_padded);
+        STEEL_PRAGMA_UNROLL
+        for (short c = 0; c < 4; c++) {
+          b0[h * 4 + c] = u0[c];
+          b1[h * 4 + c] = u1[c];
+        }
+      }
+      BaseNAXFrag::mma(
+          Dtile.frag_at(0, j),
+          Dtile.frag_at(0, j + 1),
+          a,
+          metal::bool_constant<false>{},
+          b0,
+          b1,
+          metal::bool_constant<true>{});
+    }
+    a_cur0 = a_next0;
+    a_cur1 = a_next1;
+    if (more) {
+      loader_w.store(Ws + ((it + 1) & 1) * tile_size);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // The loop's last barrier ends every read of Ws: it holds the partials.
+  threadgroup float* part = (threadgroup float*)Ws;
+  if (simd_gid > 0) {
+    threadgroup float* p = part +
+        ((int(simd_gid) - 1) * n_frags * SIMD_SIZE + simd_lid) * frag_elems;
+    STEEL_PRAGMA_UNROLL
+    for (short f = 0; f < n_frags; f++) {
+      STEEL_PRAGMA_UNROLL
+      for (short e = 0; e < frag_elems; e++) {
+        p[f * SIMD_SIZE * frag_elems + e] = Dtile.frag_at(0, f)[e];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid > 0) {
+    return;
+  }
+  STEEL_PRAGMA_UNROLL
+  for (short g = 0; g < WM - 1; g++) {
+    const threadgroup float* p =
+        part + (g * n_frags * SIMD_SIZE + simd_lid) * frag_elems;
+    STEEL_PRAGMA_UNROLL
+    for (short f = 0; f < n_frags; f++) {
+      STEEL_PRAGMA_UNROLL
+      for (short e = 0; e < frag_elems; e++) {
+        Dtile.frag_at(0, f)[e] += p[f * SIMD_SIZE * frag_elems + e];
+      }
+    }
+  }
+
+  y += y_row * static_cast<int64_t>(N) + y_col;
+  if (tile_rows == SM) {
+    Dtile.store(y, N);
+  } else {
+    Dtile.store_safe(y, N, short2(BN, tile_rows));
+  }
+}
+
 // Each simdgroup computes SM rows and prefetches the next activation tile.
 // Weights use two threadgroup buffers with one barrier between K steps.
 template <
@@ -941,7 +1115,7 @@ METAL_FUNC void qmm_t_nax_staged_impl(
   static_assert(
       sizeof(T) == 2, "Two tiles fit threadgroup memory for 16-bit T");
 
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int tile_size = BN * BK_padded;
@@ -955,6 +1129,17 @@ METAL_FUNC void qmm_t_nax_staged_impl(
       group_size,
       bits>;
   using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
+
+  // At most SM rows in all: split each BK step over the simdgroups instead
+  // unless disabled by the host (MLX_NAX_KSPLIT=0 or
+  // MLX_QMV_BATCH_INVARIANT=1).
+  if constexpr ((BM / SM) * 16 == BK) {
+    if ((is_function_constant_defined(use_ksplit) && use_ksplit) && M <= SM) {
+      qmm_t_nax_staged_ksplit_impl<T, group_size, bits, U, BM, BK, BN, SM>(
+          w, scales, biases, x, y, Ws, K, N, M, k_end, tid, simd_gid, simd_lid);
+      return;
+    }
+  }
 
   const int K_w = K * bytes_per_pack / pack_factor;
   const int K_g = K / group_size;
@@ -1117,12 +1302,12 @@ METAL_FUNC void qmm_t_nax_tgp_impl(
 
   (void)lid;
 
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
 
-  using loader_w_t = QuantizedBlockLoader<
+  using loader_w_t = AffineQuantizedNAXBlockLoader<
       T,
       BN,
       BK,
@@ -1261,12 +1446,12 @@ METAL_FUNC void qmm_n_nax_tgp_impl(
   static_assert(BK >= SIMD_SIZE, "BK should be larger than SIMD_SIZE");
   static_assert(BK % SIMD_SIZE == 0, "BK should be divisible by SIMD_SIZE");
 
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
 
   constexpr int BN_padded = (BN + 16 / sizeof(T));
 
-  using loader_w_t = QuantizedBlockLoader<
+  using loader_w_t = AffineQuantizedNAXBlockLoader<
       T,
       BK,
       BN,
@@ -1457,7 +1642,7 @@ template <
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int BK_padded = (BK + 16 / sizeof(T));
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
 
   threadgroup T Ws[(WN == 1 ? 2 : 1) * BN * BK_padded];
@@ -1741,12 +1926,12 @@ template <
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int BN_padded = (BN + 16 / sizeof(T));
 
-  using loader_w_t = QuantizedBlockLoader<
+  using loader_w_t = AffineQuantizedNAXBlockLoader<
       T,
       transpose ? BN : BK,
       transpose ? BK : BN,
@@ -1816,8 +2001,6 @@ template <
 
   using AccumType = float;
 
-  const bool sg_active = sgp_sm > 0;
-
   NAXTile<AccumType, TM, TN> Dtile;
   Dtile.clear();
 
@@ -1848,33 +2031,31 @@ template <
 
         STEEL_PRAGMA_NO_UNROLL
         for (int kk1 = 0; kk1 < BK; kk1 += SK) {
-          if (sg_active) {
-            NAXTile<T, TM, TK> Atile;
-            NAXTile<T, BR, BC> Btile;
+          NAXTile<T, TM, TK> Atile;
+          NAXTile<T, BR, BC> Btile;
 
-            volatile int compiler_barrier;
+          volatile int compiler_barrier;
 
-            if constexpr (kAlignedM.value) {
-              Atile.load(xn + kk1, K);
-            } else {
-              Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
-            }
-
-            if constexpr (transpose) {
-              Btile.template load<T, BK_padded, 1>(Ws + tn * BK_padded + kk1);
-            } else {
-              Btile.template load<T, BN_padded, 1>(Ws + tn + kk1 * BN_padded);
-            }
-
-            tile_matmad_nax(
-                Dtile,
-                Atile,
-                metal::bool_constant<false>{},
-                Btile,
-                metal::bool_constant<transpose>{});
-
-            (void)compiler_barrier;
+          if constexpr (kAlignedM.value) {
+            Atile.load(xn + kk1, K);
+          } else {
+            Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
           }
+
+          if constexpr (transpose) {
+            Btile.template load<T, BK_padded, 1>(Ws + tn * BK_padded + kk1);
+          } else {
+            Btile.template load<T, BN_padded, 1>(Ws + tn + kk1 * BN_padded);
+          }
+
+          tile_matmad_nax(
+              Dtile,
+              Atile,
+              metal::bool_constant<false>{},
+              Btile,
+              metal::bool_constant<transpose>{});
+
+          (void)compiler_barrier;
         }
 
         xn += BK;
@@ -1888,30 +2069,28 @@ template <
 
         STEEL_PRAGMA_NO_UNROLL
         for (int kk1 = 0; kk1 < BK; kk1 += SK) {
-          if (sg_active) {
-            NAXTile<T, TM, TK> Atile;
-            NAXTile<T, BR, BC> Btile;
+          NAXTile<T, TM, TK> Atile;
+          NAXTile<T, BR, BC> Btile;
 
-            volatile int compiler_barrier;
+          volatile int compiler_barrier;
 
-            const short psk = min(int(SK), max(0, (k_remain - kk1)));
-            Atile.load_safe(xn + kk1, K, short2(psk, sgp_sm));
+          const short psk = min(int(SK), max(0, (k_remain - kk1)));
+          Atile.load_safe(xn + kk1, K, short2(psk, sgp_sm));
 
-            if constexpr (transpose) {
-              Btile.template load<T, BK_padded, 1>(Ws + tn * BK_padded + kk1);
-            } else {
-              Btile.template load<T, BN_padded, 1>(Ws + tn + kk1 * BN_padded);
-            }
-
-            tile_matmad_nax(
-                Dtile,
-                Atile,
-                metal::bool_constant<false>{},
-                Btile,
-                metal::bool_constant<transpose>{});
-
-            (void)compiler_barrier;
+          if constexpr (transpose) {
+            Btile.template load<T, BK_padded, 1>(Ws + tn * BK_padded + kk1);
+          } else {
+            Btile.template load<T, BN_padded, 1>(Ws + tn + kk1 * BN_padded);
           }
+
+          tile_matmad_nax(
+              Dtile,
+              Atile,
+              metal::bool_constant<false>{},
+              Btile,
+              metal::bool_constant<transpose>{});
+
+          (void)compiler_barrier;
         }
       }
 
@@ -2201,7 +2380,7 @@ template <
     short bits>
 struct QuantizedBlockLoaderInt {
   static_assert(bits == 4 || bits == 6 || bits == 8, "4, 6 and 8 bits");
-  MLX_MTL_CONST short pack_factor = get_pack_factor<bits, 8>();
+  MLX_MTL_CONST short pack_factor = get_affine_pack_factor<bits, 8>();
   MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
   MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
   MLX_MTL_CONST short n_reads = (BCOLS_PACKED * BROWS) / tgp_size;
@@ -2329,7 +2508,7 @@ METAL_FUNC void qmm_t_int_nax_staged_impl(
     uint simd_lid [[thread_index_in_simdgroup]]) {
   static_assert(BK == 64 && BN == 64 && SM == 16, "64-column, 16-row tiles");
 
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
   constexpr int BK_padded = BK + 16;
   constexpr int tile_size = BN * BK_padded;
@@ -2595,7 +2774,7 @@ template <typename T, int group_size, int bits, int BM = 64, int WM = 4>
   constexpr int BK = 64;
   constexpr int BN = 64;
   constexpr int GS = BK / (group_size < BK ? group_size : BK);
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
   threadgroup int8_t Ws[2 * BN * (BK + 16)];
   threadgroup T Sb[2 * GS * BN] __attribute__((aligned(16)));

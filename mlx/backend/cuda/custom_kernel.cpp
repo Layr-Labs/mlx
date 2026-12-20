@@ -181,7 +181,7 @@ CustomKernelFunction cuda_kernel(
     std::string kernel_name =
         "custom_kernel_" + name + template_arguments_hash(template_args);
 
-    const auto& [kernel_source, source_hash] = cache->get(kernel_name, [&] {
+    const auto& kernel_source = cache->get(kernel_name, [&] {
       return build_kernel(
           kernel_name,
           header,
@@ -198,7 +198,7 @@ CustomKernelFunction cuda_kernel(
       std::cout << "Generated source code for `" << kernel_name
                 << "`:" << std::endl
                 << "```" << std::endl
-                << kernel_source << std::endl
+                << kernel_source.first << std::endl
                 << "```" << std::endl;
     }
 
@@ -208,8 +208,7 @@ CustomKernelFunction cuda_kernel(
         std::make_shared<CustomKernel>(
             s,
             std::move(kernel_name),
-            kernel_source,
-            source_hash,
+            kernel_source.first,
             grid,
             threadgroup,
             shape_infos,
@@ -244,7 +243,6 @@ std::vector<array> precompiled_cuda_kernel(
           to_stream(s),
           name,
           compiled_source,
-          std::hash<std::string>{}(compiled_source),
           grid,
           threadgroup,
           shape_infos,
@@ -294,7 +292,9 @@ void CustomKernel::eval_gpu(
   // Compile the custom kernel
   std::string kernel_name =
       (is_precompiled_) ? name_ : "mlx::core::cu::" + name_;
-  std::string module_name = fmt::format("{}_{:x}", name_, source_hash_);
+  const std::string& source = source_->source;
+  std::string module_name =
+      fmt::format("{}_{:x}", name_, std::hash<std::string>{}(source));
   bool use_disk_cache =
       !is_precompiled_ && config::get("MLX_CUDA_CACHE_CUSTOM_KERNELS", false);
   if (use_disk_cache) {
@@ -305,7 +305,7 @@ void CustomKernel::eval_gpu(
       module_name,
       [&]() {
         return std::make_tuple(
-            is_precompiled_, source_, std::vector{kernel_name});
+            is_precompiled_, source, std::vector{kernel_name});
       },
       use_disk_cache);
 

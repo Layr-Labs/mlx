@@ -189,6 +189,57 @@ inline int max_mb_per_buffer(int default_value) {
       config::MLX_MAX_MB_PER_BUFFER, "MLX_MAX_MB_PER_BUFFER", default_value);
 }
 
+// Output tile of the steel affine quantized matmul on GPUs without neural
+// accelerators (see `qmm` in backend/metal/quantized.cpp): 32, 64, 6432,
+// 3264 or 6464, or 0 (default) for the input width's own tile. Builds whose
+// kernels come only from the precompiled library keep 32 x 32.
+inline int qmm_steel_tile() {
+  static int tile_ = config::get("MLX_QMM_STEEL_TILE", 0);
+  return tile_;
+}
+
+// Fewest 64 x 64 threadgroups a product must fill to take a tile other than
+// 32 x 32 (fewer keep 32 x 32 and their GPU occupancy).
+inline int qmm_steel_tile_min_groups() {
+  static int groups_ = config::get("MLX_QMM_STEEL_TILE_MIN_GROUPS", 0);
+  return groups_;
+}
+
+// Quantized matmuls (x @ w.T) with fewer rows than the vector limit use only
+// the vector kernels (see `QuantizedMatmul::eval_gpu` in
+// backend/metal/quantized.cpp). Then a row has the same bits at each row count
+// from 2 to the limit - 1.
+inline bool qmv_batch_invariant() {
+  static bool invariant_ = config::get("MLX_QMV_BATCH_INVARIANT", 0);
+  return invariant_;
+}
+
+// Enable K-split across simdgroups in staged NAX affine qmm when M <= 16.
+// Opt-in (default 0) because 4-way K-split changes FP32 K-reduction summation
+// order at 8 <= M <= 16; disabled automatically when MLX_QMV_BATCH_INVARIANT=1
+// is set.
+inline bool nax_ksplit() {
+  static bool enabled_ = config::get("MLX_NAX_KSPLIT", 0) != 0;
+  return enabled_;
+}
+
+inline bool metal_fast_synch() {
+  static bool metal_fast_synch = config::get("MLX_METAL_FAST_SYNCH", 0);
+  return metal_fast_synch;
+}
+
+// A cross-device fast fence update in one dispatch (fence_update_coherent).
+inline bool metal_fused_fence_update() {
+  static bool fused = config::get("MLX_METAL_FUSED_FENCE_UPDATE", 0);
+  return fused;
+}
+
+// Custom kernels wait for their fenced inputs from a CPU stream themselves.
+inline bool metal_fenced_inputs() {
+  static bool fenced = config::get("MLX_METAL_FENCED_INPUTS", 0);
+  return fenced;
+}
+
 inline bool enable_tf32() {
   return config::get_cached(config::MLX_ENABLE_TF32, "MLX_ENABLE_TF32", 1);
 }

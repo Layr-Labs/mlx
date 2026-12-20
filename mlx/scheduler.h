@@ -44,16 +44,23 @@ class MLX_API Scheduler {
   friend class ActiveTask;
 
   void notify_new_task(const Stream& stream) {
+    if (stream.device.type == Device::cpu) {
+      n_active_cpu_tasks_.fetch_add(1);
+    }
     n_active_tasks_.fetch_add(1);
   }
 
   void notify_task_completion(const Stream& stream) {
+    if (stream.device.type == Device::cpu) {
+      n_active_cpu_tasks_.fetch_sub(1);
+    }
     n_active_tasks_.fetch_sub(1);
     n_active_tasks_.notify_all();
   }
 
   StreamThread& get_thread(Stream s);
 
+  std::atomic<int> n_active_cpu_tasks_{0};
   std::atomic<int> n_active_tasks_{0};
   std::unordered_map<int, std::unique_ptr<StreamThread>> threads_;
   std::shared_mutex threads_mtx_;
@@ -81,6 +88,17 @@ inline void signal_event(Stream s, Event event, F&& f) {
 inline void check_error(Stream s) {
   scheduler().check_error(s);
 }
+
+// While an object of this class lives, enqueue on this thread does not throw
+// the error that an earlier stream task stored. synchronize throws it later.
+// async_eval uses it so that it never throws a stream task error.
+class MLX_API DeferStreamErrors {
+ public:
+  DeferStreamErrors();
+  ~DeferStreamErrors();
+  DeferStreamErrors(const DeferStreamErrors&) = delete;
+  DeferStreamErrors& operator=(const DeferStreamErrors&) = delete;
+};
 
 inline void wait_for_capacity(const std::set<Stream>& open_streams) {
   scheduler().wait_for_capacity(open_streams);

@@ -5,6 +5,7 @@
 #include "mlx/allocator.h"
 #include "mlx/backend/common/buffer_cache.h"
 #include "mlx/backend/cuda/cuda_utils.h"
+#include "mlx/memory.h"
 
 #include <cuda_runtime.h>
 #include <mutex>
@@ -58,6 +59,7 @@ class CudaAllocator : public allocator::Allocator {
   // host memory), and copy the data over. Pass |stream| to copy asynchronously.
   void move_to_unified_memory(CudaBuffer& buf, cudaStream_t stream = nullptr);
 
+  MemorySnapshot get_memory_snapshot();
   // Replace the memory of |buf| with memory on |device| and copy the data
   // over synchronously.
   void move_to_device_memory(CudaBuffer& buf, CommandEncoder& encoder);

@@ -839,7 +839,7 @@ void sdpa_vector_2pass(
   // Set the kernel name
   std::string kname;
   kname.reserve(64);
-  kname += "sdpa_vector_2pass_1";
+  kname += "sdpa_vector_2pass_fp32partials_1";
   int gqa_factor = q.shape(1) / k.shape(1);
   bool gqa_dims =
       (gqa_factor == 8 && (q.shape(-1) == 64 || q.shape(-1) == 128)) ||
@@ -916,7 +916,8 @@ void sdpa_vector_2pass(
       intermediate_shape.end(), out.shape().begin(), out.shape().end() - 1);
   intermediate_shape.push_back(blocks);
   intermediate_shape.push_back(out.shape().back());
-  array intermediate(intermediate_shape, q.dtype(), nullptr, {});
+  // Keep unnormalized partials in float until the final reduction.
+  array intermediate(intermediate_shape, float32, nullptr, {});
   intermediate_shape.pop_back();
   array sums(intermediate_shape, float32, nullptr, {});
   array maxs(std::move(intermediate_shape), float32, nullptr, {});
@@ -1010,12 +1011,10 @@ void sdpa_vector_2pass(
 
   // Final pass
   kname.clear();
-  concatenate(
-      kname,
-      "sdpa_vector_2pass_2_",
-      get_type_string(q.dtype()),
-      '_',
-      v.shape(-1));
+  kname = "sdpa_vector_2pass_fp32partials_2_";
+  kname += get_type_string(q.dtype());
+  kname += "_";
+  kname += std::to_string(v.shape(-1));
 
   // Get the kernel
   kernel = d.get_kernel(kname);
@@ -1964,7 +1963,8 @@ void ScaledDotProductAttention::eval_gpu(
         // If either the batch or head dimension is a singleton, the other can
         // be transposed with the sequence dimension
         auto bidx = shape[0] == 1 ? 1 : 0;
-        return (strides[3] == 1) && (strides[2] == shape[3] * shape[bidx]) &&
+        return (strides[3] == 1) &&
+            (strides[2] == static_cast<int64_t>(shape[3]) * shape[bidx]) &&
             (strides[bidx] == shape[3]);
       }
       return false;

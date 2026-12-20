@@ -5,6 +5,7 @@
 #include "mlx/backend/common/compiled.h"
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/gptoss_mxfp4_policy.h"
 #include "mlx/backend/metal/kernels.h"
 #include "mlx/backend/metal/matmul.h"
 #include "mlx/backend/metal/reduce.h"
@@ -15,6 +16,10 @@
 #include "mlx/utils.h"
 
 namespace mlx::core {
+
+using metal::classify_gemma4_expert_qmm;
+using metal::Gemma4ExpertQMMRoute;
+using metal::Gemma4ExpertQMMRouteInput;
 
 namespace {
 
@@ -50,6 +55,26 @@ auto get_qmm_nax_kernel_wrapped(
   template_def = get_template_definition(
       name, fname, type, group_size, bits, std::forward<Args>(args)...);
   return get_qmm_nax_kernel(d, name, template_def, mode);
+}
+
+template <typename... Args>
+auto get_qmm_nax_kernel_wrapped_fc(
+    metal::Device& d,
+    const std::string& name,
+    const std::string& hash_name,
+    const metal::MTLFCList& func_consts,
+    const std::string& func,
+    const std::string& mode,
+    const std::string& type,
+    int group_size,
+    int bits,
+    Args... args) {
+  std::string template_def;
+  std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
+  template_def = get_template_definition(
+      name, fname, type, group_size, bits, std::forward<Args>(args)...);
+  return get_qmm_nax_kernel(
+      d, name, template_def, mode, hash_name, func_consts);
 }
 
 inline array
@@ -1024,6 +1049,15 @@ bool use_qmm_t_nax_staged(const array& x, bool transpose, bool aligned_n) {
       (x.dtype() == float16 || x.dtype() == bfloat16) && (x.offset() % 8 == 0);
 }
 
+// Enable 4-way simdgroup K-split in staged NAX affine qmm/qmm_splitk when
+// M <= 16. Suppressed whenever batch-invariant or prefill-row-invariant
+// reduction order is required (with Layr-Labs/mlx#71, pass
+// `allow_ksplit = (ref_rows <= 0)` from `qmm_splitk` -> `qmm` -> `qmm_nax`
+// when `split_k <= 1`).
+inline bool use_qmm_nax_ksplit(bool allow_ksplit = true) {
+  return allow_ksplit && env::nax_ksplit() && !env::qmv_batch_invariant();
+}
+
 void qmm_nax(
     const array& x,
     const array& w,
@@ -1039,7 +1073,8 @@ void qmm_nax(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    bool allow_ksplit = true) {
   int B = out.size() / M / N;
 
   int wm = 2;
@@ -1052,7 +1087,8 @@ void qmm_nax(
   int bk = 64;
 
   bool aligned_n = transpose && (N % bn == 0);
-  if (use_qmm_t_nax_staged(x, transpose, aligned_n)) {
+  bool use_staged = use_qmm_t_nax_staged(x, transpose, aligned_n);
+  if (use_staged) {
     wm = 4;
     wn = 1;
     bm = 64;
@@ -1084,7 +1120,30 @@ void qmm_nax(
       "_wn_",
       wn);
   std::string template_def;
-  MTL::ComputePipelineState* kernel = get_qmm_nax_kernel_wrapped(
+  MTL::ComputePipelineState* kernel;
+  if (use_staged && mode == "affine") {
+    bool split = use_qmm_nax_ksplit(allow_ksplit);
+    metal::MTLFCList constants = {{&split, MTL::DataType::DataTypeBool, 203}};
+    kernel = get_qmm_nax_kernel_wrapped_fc(
+      d,
+      kname,
+      kname + (split ? "_ksplit_1" : "_ksplit_0"),
+      constants,
+      transpose ? "qmm_t_nax" : "qmm_n_nax",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      aligned_n,
+      batched,
+      bm,
+      bk,
+      bn,
+      wm,
+      wn);
+  } else {
+    kernel = get_qmm_nax_kernel_wrapped(
       d,
       kname,
       transpose ? "qmm_t_nax" : "qmm_n_nax",
@@ -1100,6 +1159,7 @@ void qmm_nax(
       bn,
       wm,
       wn);
+  }
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -1411,7 +1471,8 @@ void qmm(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    bool allow_ksplit = true) {
   assert(
       (!global_scale || !biases) &&
       "qmm cannot have both biases and global scale");
@@ -1436,16 +1497,71 @@ void qmm(
         /* int K = */ K,
         /* metal::Device& d = */ d,
         /* const Stream& s = */ s,
-        /* const std::string& mode = */ mode);
+        /* const std::string& mode = */ mode,
+        /* bool allow_ksplit = */ allow_ksplit);
   }
 
   int B = out.size() / M / N;
 
+  // Prompt-sized products (256 rows or more) take a larger output tile than
+  // 32 x 32 on a GPU without neural accelerators (the NAX kernel above serves
+  // the rest): 64 rows x 32 columns for 16-bit inputs and 32 rows x 64
+  // columns for FP32 by default (measured on the M3 Ultra, 512-row products of
+  // a 4-bit 27B: 64 x 32 is 4-6% faster than 32 x 32 for BF16; FP32's
+  // threadgroup tiles are twice as large, and its 64 x 64 tile is slower while
+  // 32 x 64 rereads the FP32 rows half as often). Every output element still
+  // accumulates the same 8-wide K slabs in the same order with the same
+  // simdgroup multiply-accumulates, from the same dequantized values, whatever
+  // the tile's rows, columns or K depth: no element's bits change, only which
+  // threadgroup computes it. MLX_QMM_STEEL_TILE (or the calling thread's
+  // mlx_metal_set_thread_qmm_steel_tile) picks another tile: 32 (32 x 32, as
+  // before), 64 (64 x 64), 6432 (64 rows x 32 columns), 3264, or 6464 (64 x 64,
+  // K depth 64 for 16-bit inputs in groups of 64 or more).
+  int requested = metal::thread_qmm_steel_tile();
+  if (requested == 0) {
+    requested = env::qmm_steel_tile();
+    int groups =
+        (N / 64) * ((M + 63) / 64) * std::max(1, int(out.size() / M / N));
+    if (groups < env::qmm_steel_tile_min_groups()) {
+      requested = 32;
+    } else if (requested == 0) {
+      // Measured at prompt frames; fewer rows keep 32 x 32 (and their
+      // threadgroup count) unless a tile is chosen explicitly.
+      requested = M < 256 ? 32 : (x.itemsize() <= 2 ? 6432 : 3264);
+    }
+  }
+  int bm = 32, bn = 32, bk = 32;
+  // Only kernels compiled at run time take a tile other than 32 x 32: the
+  // precompiled library instantiates `affine_qmm_t` at 32 x 32 only, so a
+  // build without the JIT (CMake's default MLX_METAL_JIT=OFF) keeps it.
+  if (transpose && mode == "affine" && M >= 64 && N % 64 == 0 &&
+      kernels_jit_compiled()) {
+    switch (requested) {
+      case 64:
+        bm = 64, bn = 64;
+        break;
+      case 6432:
+        bm = 64;
+        break;
+      case 3264:
+        bn = 64;
+        break;
+      case 6464:
+        // A K depth of 64 needs groups of 64 or more, and both padded
+        // tiles in 32 KiB of threadgroup memory: 16-bit inputs only (FP32
+        // tiles would take 34 KiB), else 64 x 64 at a K depth of 32.
+        bm = 64, bn = 64;
+        if (group_size >= 64 && x.itemsize() <= 2) {
+          bk = 64;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  bool wide_tile = bm != 32 || bn != 32 || bk != 32;
   int wm = 2;
   int wn = 2;
-  int bm = 32;
-  int bk = 32;
-  int bn = 32;
 
   // Tune for larger tile with Fp4HalfLoader.
   if (use_fp4_half_loader(x, mode, bits) && transpose) {
@@ -1482,7 +1598,10 @@ void qmm(
       "_bm_",
       bm,
       "_bn_",
-      bm);
+      bn);
+  if (wide_tile) {
+    concatenate(kname, "_bk_", bk);
+  }
   std::string template_def;
   MTL::ComputePipelineState* kernel = get_quantized_kernel_wrapped(
       d,
@@ -1598,7 +1717,8 @@ void qmm_splitk_nax(
   int wn = 2;
   MTL::Size group_dims(32, wn, wm);
 
-  if (use_qmm_t_nax_staged(x, true, true)) {
+  bool use_staged = use_qmm_t_nax_staged(x, true, true);
+  if (use_staged) {
     bm = 64;
     wm = 4;
     wn = 1;
@@ -1654,7 +1774,30 @@ void qmm_splitk_nax(
       wm,
       "_wn_",
       wn);
-  auto kernel = get_qmm_nax_kernel_wrapped(
+  MTL::ComputePipelineState* kernel;
+  if (use_staged && mode == "affine") {
+    bool split = use_qmm_nax_ksplit();
+    metal::MTLFCList constants = {{&split, MTL::DataType::DataTypeBool, 203}};
+    kernel = get_qmm_nax_kernel_wrapped_fc(
+      d,
+      kname,
+      kname + (split ? "_ksplit_1" : "_ksplit_0"),
+      constants,
+      "qmm_t_nax_splitk",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      true, // aligned_n
+      false, // batch
+      bm,
+      bk,
+      bn,
+      wm,
+      wn);
+  } else {
+    kernel = get_qmm_nax_kernel_wrapped(
       d,
       kname,
       "qmm_t_nax_splitk",
@@ -1670,6 +1813,7 @@ void qmm_splitk_nax(
       bn,
       wm,
       wn);
+  }
   compute_encoder.set_compute_pipeline_state(kernel);
 
   int c = 0;
@@ -2002,9 +2146,22 @@ void gather_qmv(
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
   bool fast = N % bn == 0 && K % qmv_fast_k_alignment(bits) == 0;
+  bool fast_tail = false;
+  if (mode == "mxfp4" && group_size == 32 && bits == 4 && !global_scale &&
+      w.ndim() == 3 && w.shape(0) == 32 && K == 2880 &&
+      (N == 2880 || N == 5760) &&
+      (x.dtype() == float32 || x.dtype() == bfloat16)) {
+    const char* option = std::getenv("MLX_GPTOSS_MXFP4_DECODE_FAST_TAIL");
+    const std::string_view physical_arch =
+        d.mtl_device()->architecture()->name()->utf8String();
+    fast_tail = option ? std::string_view(option) == "1"
+                       : physical_arch == "applegpu_g16s";
+  }
   concatenate(
       kname,
-      mode + (fast ? "_gather_qmv_fast_" : "_gather_qmv_"),
+      mode +
+          (fast_tail ? "_gather_qmv_fast_tail_"
+                     : (fast ? "_gather_qmv_fast_" : "_gather_qmv_")),
       type_string,
       "_gs_",
       group_size,
@@ -2015,7 +2172,8 @@ void gather_qmv(
   auto kernel = get_quantized_kernel_wrapped(
       d,
       kname,
-      (fast ? "gather_qmv_fast" : "gather_qmv"),
+      (fast_tail ? "gather_qmv_fast_tail"
+                 : (fast ? "gather_qmv_fast" : "gather_qmv")),
       mode,
       type_string,
       group_size,
@@ -2253,7 +2411,118 @@ void gather_qmm_rhs_nax(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
-void gather_qmm_rhs(
+Gemma4ExpertQMMRoute try_gemma4_expert_qmm(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    const array& indices,
+    array& out,
+    int M,
+    int N,
+    int K,
+    metal::Device& d,
+    const Stream& s) {
+  // The classifier admits exactly E=128 (Gemma 4) and E=256 (Qwen 3.5/3.6
+  // MoE); w is rank-3 [E, N_w, K_w] by the same gate. The tile kernel is
+  // expert-count agnostic — only the descriptor builder (one thread per
+  // expert) is instantiated per expert count.
+  const int expert_count = w.shape(0);
+  const char* descriptor_kernel_name = expert_count == 256
+      ? "build_sorted_expert_tiles_bm32_e256"
+      : "build_gemma4_sorted_expert_tiles_bm32";
+  constexpr const char* tile_kernel_name =
+      "affine_gather_qmm_gemma4_expert_tiles_bfloat16_t_gs_64_b_4_"
+      "alN_true_bm_32_bn_32_bk_32";
+
+  MTL::ComputePipelineState* descriptor_kernel = nullptr;
+  MTL::ComputePipelineState* tile_kernel = nullptr;
+  try {
+    descriptor_kernel = d.get_kernel(descriptor_kernel_name);
+    tile_kernel = d.get_kernel(tile_kernel_name);
+  } catch (...) {
+    return Gemma4ExpertQMMRoute::fallback_metallib_unavailable;
+  }
+
+  constexpr int bm = 32;
+  constexpr int bn = 32;
+  constexpr int wm = 2;
+  constexpr int wn = 2;
+  // Upper bound on descriptors: sum over experts of ceil(rows_e / bm) with
+  // sum(rows_e) == M. With k experts carrying a nonzero remainder the total
+  // is at most (M - k) / bm + k <= M / bm + E - 1 for the reachable M/E.
+  const int max_tile_count = (M + bm - 1) / bm + expert_count - 1;
+
+  array descriptors({max_tile_count, 4}, uint32, nullptr, {});
+  descriptors.set_data(allocator::malloc(descriptors.nbytes()));
+  // count[0] is the descriptor count; count[1] is the builder's sortedness
+  // violation observability slot.
+  array tile_count({2}, uint32, nullptr, {});
+  tile_count.set_data(allocator::malloc(tile_count.nbytes()));
+
+  auto& compute_encoder = metal::get_command_encoder(s);
+  compute_encoder.add_temporary(descriptors);
+  compute_encoder.add_temporary(tile_count);
+  compute_encoder.set_compute_pipeline_state(descriptor_kernel);
+  compute_encoder.set_input_array(indices, 0);
+  compute_encoder.set_output_array(descriptors, 1);
+  compute_encoder.set_output_array(tile_count, 2);
+  compute_encoder.set_bytes(M, 3);
+  compute_encoder.dispatch_threads(
+      MTL::Size(expert_count, 1, 1), MTL::Size(expert_count, 1, 1));
+
+  // The descriptor builder fail-safes to count[0] == 0 when the purportedly
+  // sorted indices violate the non-decreasing invariant its binary search
+  // relies on. A zero count is unambiguous here: the selector's assignment
+  // gate guarantees M is one of 4096/8192/16384, so a valid build always
+  // emits at least one tile. Drain the stream and send retracted calls to
+  // the unsorted gather route rather than running the tile kernel.
+  //
+  // MLX_GATHER_QMM_EXPERT_SLICES=trust skips this drain entirely: the tile
+  // grid below is already over-dispatched (max_tile_count threadgroups;
+  // the kernel early-returns slots >= count[0]), so the readback exists
+  // ONLY to observe a retracted build. Under trust the caller asserts the
+  // sorted contract is machine-guaranteed (the Swift SwitchGLU prefill
+  // path sorts on-device just before this call); a genuine violation then
+  // yields undefined output for this matmul instead of the legacy result.
+  // Measured cost of the drain: ~120 stream drains per 512-token prefill
+  // chunk (3 gathers x 40 MoE layers) — it cancels the tile kernel's
+  // 12-23%/unit win end-to-end. A device-side legacy fallback (dispatch-
+  // diet item 1.3) would make trust the only behavior.
+  if (!d.gemma4_expert_qmm_trust_sorted()) {
+    compute_encoder.synchronize();
+    const uint32_t* counts = tile_count.data<uint32_t>();
+    if (counts[0] == 0) {
+      // count[1] flags a detected sortedness violation; attribute the
+      // retract to its own bucket. Any other unusable build keeps the
+      // metallib bucket.
+      return counts[1] == 1u
+          ? Gemma4ExpertQMMRoute::fallback_sortedness_retracted
+          : Gemma4ExpertQMMRoute::fallback_metallib_unavailable;
+    }
+  }
+
+  compute_encoder.set_compute_pipeline_state(tile_kernel);
+  int c = 0;
+  compute_encoder.set_input_array(x, c++);
+  compute_encoder.set_input_array(w, c++);
+  compute_encoder.set_input_array(scales, c++);
+  compute_encoder.set_input_array(biases, c++);
+  compute_encoder.set_input_array(descriptors, c++);
+  compute_encoder.set_input_array(tile_count, c++);
+  compute_encoder.set_output_array(out, c++);
+  compute_encoder.set_bytes(K, c++);
+  compute_encoder.set_bytes(N, c++);
+
+  compute_encoder.dispatch_threadgroups(
+      MTL::Size((N + bn - 1) / bn, max_tile_count, 1), MTL::Size(32, wn, wm));
+  return Gemma4ExpertQMMRoute::hit;
+}
+
+// Returns false when the indices are found to be unsorted. The row-tile
+// kernels below read per-expert offsets and give a correct result only for
+// sorted indices, so the caller must then use the unsorted gather route.
+bool gather_qmm_rhs(
     const array& x_,
     const array& w_,
     const array& scales_,
@@ -2269,10 +2538,19 @@ void gather_qmm_rhs(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
-  if (metal::is_nax_available() &&
-      (env::enable_tf32() || x_.dtype() != float32)) {
-    return gather_qmm_rhs_nax(
+    const std::string mode) {
+  const bool nax_takes_call = metal::is_nax_available() &&
+      (env::enable_tf32() || x_.dtype() != float32);
+  if (nax_takes_call) {
+    if (d.gemma4_expert_qmm_diagnostics_armed() &&
+        d.gemma4_expert_qmm_requested()) {
+      Gemma4ExpertQMMRouteInput route_input;
+      route_input.requested = true;
+      route_input.outer_route = true;
+      route_input.nax_available = true;
+      d.record_armed_gemma4_expert_qmm(classify_gemma4_expert_qmm(route_input));
+    }
+    gather_qmm_rhs_nax(
         /* const array& x_ = */ x_,
         /* const array& w_ = */ w_,
         /* const array& scales_ = */ scales_,
@@ -2289,6 +2567,7 @@ void gather_qmm_rhs(
         /* metal::Device& d = */ d,
         /* const Stream& s = */ s,
         /* const std::string mode = */ mode);
+    return true;
   }
 
   // Start by normalizing the indices
@@ -2324,10 +2603,101 @@ void gather_qmm_rhs(
     gs = ensure_row_contiguous(*global_scale, d, s);
   }
 
+  if (d.gemma4_expert_qmm_requested()) {
+    auto shape_dim = [](const array& value, int axis) {
+      return value.ndim() > axis ? value.shape(axis) : 0;
+    };
+    Gemma4ExpertQMMRouteInput route_input;
+    route_input.requested = true;
+    route_input.aot_available = d.gemma4_expert_qmm_aot_available();
+    route_input.nax_available = false;
+    route_input.outer_route = true;
+    route_input.affine = mode == "affine";
+    route_input.transpose = transpose;
+    route_input.has_bias = biases_.has_value();
+    route_input.indices_uint32 = indices.dtype() == uint32;
+    route_input.indices_contiguous = indices.flags().row_contiguous;
+    route_input.x_bfloat16 = x.dtype() == bfloat16;
+    route_input.x_contiguous = x.flags().row_contiguous;
+    route_input.w_uint32 = w.dtype() == uint32;
+    route_input.w_contiguous = w.flags().row_contiguous;
+    route_input.scales_bfloat16 = scales.dtype() == bfloat16;
+    route_input.scales_contiguous = scales.flags().row_contiguous;
+    // Classification reads the raw bias tensor; normalization is spent only
+    // in the winning-route branch below. The legacy block at the end of this
+    // function retains its original normalization point and ordering.
+    route_input.biases_bfloat16 = biases_ && biases_->dtype() == bfloat16;
+    route_input.biases_contiguous = biases_ && biases_->flags().row_contiguous;
+    route_input.group_size = group_size;
+    route_input.bits = bits;
+    route_input.expert_count = w.size() / w.shape(-1) / w.shape(-2);
+    route_input.assignments = M;
+    route_input.index_count = indices.size();
+    route_input.k = K;
+    route_input.n = N;
+    route_input.x_rank = x.ndim();
+    route_input.x_dim0 = shape_dim(x, 0);
+    route_input.x_dim1 = shape_dim(x, 1);
+    route_input.x_dim2 = shape_dim(x, 2);
+    route_input.w_rank = w.ndim();
+    route_input.w_dim0 = shape_dim(w, 0);
+    route_input.w_dim1 = shape_dim(w, 1);
+    route_input.w_dim2 = shape_dim(w, 2);
+    route_input.scales_rank = scales.ndim();
+    route_input.scales_dim0 = shape_dim(scales, 0);
+    route_input.scales_dim1 = shape_dim(scales, 1);
+    route_input.scales_dim2 = shape_dim(scales, 2);
+    if (biases_) {
+      route_input.biases_rank = biases_->ndim();
+      route_input.biases_dim0 = shape_dim(*biases_, 0);
+      route_input.biases_dim1 = shape_dim(*biases_, 1);
+      route_input.biases_dim2 = shape_dim(*biases_, 2);
+    }
+
+    auto route = classify_gemma4_expert_qmm(route_input);
+    if (route == Gemma4ExpertQMMRoute::hit) {
+      // A hit requires has_bias, so dereferencing biases_ is safe.
+      array expert_biases = ensure_row_contiguous(*biases_, d, s);
+      route = try_gemma4_expert_qmm(
+          x, w, scales, expert_biases, indices, out, M, N, K, d, s);
+      if (route == Gemma4ExpertQMMRoute::hit) {
+        if (d.gemma4_expert_qmm_diagnostics_armed()) {
+          d.record_armed_gemma4_expert_qmm(route);
+        }
+        return true;
+      }
+      // A retracted build attributes to its own counter bucket
+      // (fallback_sortedness_retracted); missing AOT kernels keep the
+      // metallib bucket.
+    }
+    if (d.gemma4_expert_qmm_diagnostics_armed()) {
+      d.record_armed_gemma4_expert_qmm(route);
+    }
+    if (route == Gemma4ExpertQMMRoute::fallback_sortedness_retracted) {
+      return false;
+    }
+  }
+
+  // Legacy gather path. Its normalization and dispatch order intentionally
+  // remain the global behavior for every non-exact call.
+
   // TODO: Tune the block sizes
   int E = w.size() / w.shape(-1) / w.shape(-2);
   int bm = 16, bn = 32, bk = 32;
   int wm = 1, wn = 2;
+
+  if (mode == "mxfp4" && transpose && group_size == 32 && bits == 4 &&
+      w.ndim() == 3 && w.shape(0) == 32 && K == 2880 &&
+      (N == 2880 || N == 5760) && M >= 64 &&
+      (x.dtype() == float32 || x.dtype() == bfloat16)) {
+    const auto tile = metal::gptoss_mxfp4_prefill_tile(
+        std::getenv("MLX_GPTOSS_MXFP4_PREFILL_TILE"));
+    bm = tile.bm;
+    bn = tile.bn;
+    bk = tile.bk;
+    wm = tile.wm;
+    wn = tile.wn;
+  }
 
   const bool align_N = (N % bn) == 0;
   const bool align_K = (K % bk) == 0;
@@ -2346,6 +2716,10 @@ void gather_qmm_rhs(
       bits,
       global_scale ? "_hgs_1" : "_hgs_0",
       transpose ? "_t_1" : "_t_0");
+
+  if (bm != 16 || bn != 32 || bk != 32 || wm != 1 || wn != 2) {
+    concatenate(kname, "_bm_", bm, "_bn_", bn, "_bk_", bk, "_wm_", wm, "_wn_", wn);
+  }
 
   metal::MTLFCList func_consts = {
       {&align_N, MTL::DataType::DataTypeBool, 201},
@@ -2406,6 +2780,7 @@ void gather_qmm_rhs(
   compute_encoder.set_bytes(E, c++);
 
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+  return true;
 }
 
 void dispatch_qmv(
@@ -2486,8 +2861,9 @@ void dispatch_qmm_t(
   int vector_limit = get_qmv_batch_limit(K, N, d);
   auto mode = quantization_mode_to_string(qmode);
 
+  const bool vector_rows = env::qmv_batch_invariant() && M < vector_limit;
   // For few rows use qmv_mma when N/K is large enough.
-  if (non_batched && (M <= 16) &&
+  if (!vector_rows && non_batched && (M <= 16) &&
       use_qmv_mma(x, w, scales, qmode, group_size, bits, M, N, K, d)) {
     qmv_mma(
         x,
@@ -2508,14 +2884,14 @@ void dispatch_qmm_t(
   }
 
   // For affine weights use int8 MMAs when output is large enough.
-  if (non_batched && (qmode == QuantizationMode::Affine) &&
+  if (!vector_rows && non_batched && (qmode == QuantizationMode::Affine) &&
       use_qmm_int_nax(x, M, N, K, group_size, bits)) {
     qmm_int_nax(x, w, scales, *biases, out, group_size, bits, M, N, K, d, s);
     return;
   }
 
   // For mid rows use NAX qmm when output is large enough.
-  if (non_batched && (M >= 8) && (M < vector_limit) && (M * N >= 16384) &&
+  if (!vector_rows && non_batched && (M >= 8) && (M < vector_limit) && (M * N >= 16384) &&
       use_qmm_nax_splitk(x, M, N, K, group_size)) {
     qmm_splitk_nax(
         x,
@@ -2708,6 +3084,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   return;
 }
 
+// Single source for the sorted-RHS expert route gate. Both the diagnostics
+// record below and the dispatch decision evaluate this one predicate so a
+// future tuning change cannot desynchronize them.
+// TODO: Tune 16 and 4 here a bit better.
+static constexpr bool
+takes_sorted_rhs_route(int M, int B, int E, bool right_sorted) {
+  return M == 1 && B >= 16 && right_sorted && B / E >= 4;
+}
+
 void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   auto& d = metal::device(s.device);
@@ -2747,28 +3132,36 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int vector_limit = transpose_ ? get_qmv_batch_limit(K, N, d) : 4;
   auto mode = quantization_mode_to_string(mode_);
 
+  if (d.gemma4_expert_qmm_diagnostics_armed() &&
+      d.gemma4_expert_qmm_requested() &&
+      !takes_sorted_rhs_route(M, B, E, right_sorted_)) {
+    Gemma4ExpertQMMRouteInput route_input;
+    route_input.requested = true;
+    route_input.outer_route = false;
+    d.record_armed_gemma4_expert_qmm(classify_gemma4_expert_qmm(route_input));
+  }
+
   // We are walking x in order and w is also in order so we can batch up the
-  // matmuls and reuse reading x and w.
-  //
-  // TODO: Tune 16 and 4 here a bit better.
-  if (M == 1 && B >= 16 && right_sorted_ == true && B / E >= 4) {
-    gather_qmm_rhs(
-        x,
-        w,
-        scales,
-        biases,
-        global_scale,
-        rhs_indices,
-        out,
-        transpose_,
-        group_size_,
-        bits_,
-        x.size() / K,
-        N,
-        K,
-        d,
-        s,
-        mode);
+  // matmuls and reuse reading x and w. When gather_qmm_rhs finds the indices
+  // unsorted, it returns false and the unsorted routes below run instead.
+  if (takes_sorted_rhs_route(M, B, E, right_sorted_) &&
+      gather_qmm_rhs(
+          x,
+          w,
+          scales,
+          biases,
+          global_scale,
+          rhs_indices,
+          out,
+          transpose_,
+          group_size_,
+          bits_,
+          x.size() / K,
+          N,
+          K,
+          d,
+          s,
+          mode)) {
     return;
   }
 

@@ -26,11 +26,22 @@ inputs:
     description: 'Use this instead of inputs.toolkit in the ccache key'
     required: false
     default: ''
+  ccache-fallback:
+    description: 'A second restore-keys prefix for the ccache files'
+    required: false
+    default: ''
+  install-macos-deps:
+    description: 'Whether to run brew update and install openmpi on macOS'
+    required: false
+    default: 'true'
 
 outputs:
   cmake-args:
     description: 'The args for generating CMake project'
     value: ${{ steps.cmake-args.outputs.cmakeArgs }}
+  ccache-save-key:
+    description: 'The key for actions/cache/save of the ccache files (macOS)'
+    value: ${{ steps.ccache-keys.outputs.save }}
 
 runs:
   using: 'composite'
@@ -46,16 +57,16 @@ runs:
             openmpi-bin openmpi-common libopenmpi-dev
 
     - name: Install macOS dependencies
-      if: runner.os == 'macOS'
+      if: runner.os == 'macOS' && inputs.install-macos-deps == 'true'
       shell: bash
       run: |
-        brew install openmpi ninja
+        brew update
+        brew trust aws/tap # suppress warning in github actions
+        brew install openmpi
+        xcodebuild -version
+        swift --version
         xcodebuild -showComponent MetalToolchain
         sysctl -a | grep machdep.cpu
-        if ${{ runner.environment == 'self-hosted' }} ; then
-          echo DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer >> $GITHUB_ENV
-          echo SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk >> $GITHUB_ENV
-        fi
 
     - name: Setup Windows environment
       if: runner.os == 'Windows'
@@ -77,35 +88,45 @@ runs:
         :: Export to all steps.
         >>%GITHUB_ENV% set
 
-    # TODO Remove after following issues gets fixed:
-    # https://github.com/hendrikmuhs/ccache-action/issues/487
-    - name: Create unzip alias
-      if: runner.os == 'Windows'
-      shell: bash
-      run: |
-        mkdir -p "$RUNNER_TEMP/unzip-stand-in"
-        cat > "$RUNNER_TEMP/unzip-stand-in/unzip" <<'EOF'
-        #!/bin/sh
-        if [ "$#" -ne 3 ] || [ "$2" != -d ]; then
-          echo "unzip stand-in: expected <archive> -d <directory>" >&2
-          exit 2
-        fi
-        echo "unzip stand-in: unpacking $1 with Windows' tar" >&2
-        exec /c/Windows/System32/tar.exe -xf "$1" -C "$3"
-        EOF
-        cygpath -w "$RUNNER_TEMP/unzip-stand-in" >> "$GITHUB_PATH"
-
-    - uses: astral-sh/setup-uv@v8.2.0
+    # setup-uv fetches its 1.5 MB version manifest (raw.githubusercontent.com)
+    # with a 5-second limit. Through a Darkbloom sandbox's egress proxy that takes
+    # about 3.3 seconds when it works, and some hosts failed twice in a row on
+    # 2026-11-14; a native job has no hosted fallback. So pin uv and hand setup-uv
+    # a one-entry manifest inline (data: URL, nothing to fetch). The archive still
+    # comes from the Astral mirror, with the tool cache's own retries, and must
+    # match this SHA-256 (the official manifest's, 2026-11-12). Bump all three
+    # together. Only when the first try failed, wait and try once more.
+    - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+      id: setup-uv
+      continue-on-error: true
       with:
         enable-cache: false
         quiet: true
+        version: 0.13.8
+        checksum: 6b71028a6b904f2ae3340ef52e595512de807d06c0a20eaef2f692581b246558
+        manifest-file: data:application/x-ndjson;base64,eyJ2ZXJzaW9uIjoiMC4xMy44IiwiZGF0ZSI6IjIwMjYtMTEtMTJUMTc6MDM6MDdaIiwiYXJ0aWZhY3RzIjpbeyJwbGF0Zm9ybSI6ImFhcmNoNjQtYXBwbGUtZGFyd2luIiwidmFyaWFudCI6ImRlZmF1bHQiLCJ1cmwiOiJodHRwczovL2dpdGh1Yi5jb20vYXN0cmFsLXNoL3V2L3JlbGVhc2VzL2Rvd25sb2FkLzAuMTMuOC91di1hYXJjaDY0LWFwcGxlLWRhcndpbi50YXIuZ3oiLCJhcmNoaXZlX2Zvcm1hdCI6InRhci5neiIsInNoYTI1NiI6IjZiNzEwMjhhNmI5MDRmMmFlMzM0MGVmNTJlNTk1NTEyZGU4MDdkMDZjMGEyMGVhZWYyZjY5MjU4MWIyNDY1NTgifV19Cg==
 
-    - name: Use ccache
-      if: inputs.use-ccache == 'true'
-      uses: hendrikmuhs/ccache-action@v1.2.27
+    - name: Wait before the second uv setup
+      if: steps.setup-uv.outcome == 'failure'
+      shell: bash
+      run: sleep 15
+
+    - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+      if: steps.setup-uv.outcome == 'failure'
       with:
-        key: v7-${{ inputs.ccache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.ccache-toolkit || inputs.toolkit }}
-        max-size: |-
+        enable-cache: false
+        quiet: true
+        version: 0.13.8
+        checksum: 6b71028a6b904f2ae3340ef52e595512de807d06c0a20eaef2f692581b246558
+        manifest-file: data:application/x-ndjson;base64,eyJ2ZXJzaW9uIjoiMC4xMy44IiwiZGF0ZSI6IjIwMjYtMTEtMTJUMTc6MDM6MDdaIiwiYXJ0aWZhY3RzIjpbeyJwbGF0Zm9ybSI6ImFhcmNoNjQtYXBwbGUtZGFyd2luIiwidmFyaWFudCI6ImRlZmF1bHQiLCJ1cmwiOiJodHRwczovL2dpdGh1Yi5jb20vYXN0cmFsLXNoL3V2L3JlbGVhc2VzL2Rvd25sb2FkLzAuMTMuOC91di1hYXJjaDY0LWFwcGxlLWRhcndpbi50YXIuZ3oiLCJhcmNoaXZlX2Zvcm1hdCI6InRhci5neiIsInNoYTI1NiI6IjZiNzEwMjhhNmI5MDRmMmFlMzM0MGVmNTJlNTk1NTEyZGU4MDdkMDZjMGEyMGVhZWYyZjY5MjU4MWIyNDY1NTgifV19Cg==
+
+    # The organization blocks hendrikmuhs/ccache-action. The next three steps
+    # do the same work with Homebrew and actions/cache. They run on macOS only.
+    - name: Install ccache
+      if: runner.os == 'macOS' && inputs.use-ccache == 'true'
+      shell: bash
+      env:
+        MAX_SIZE: |-
           ${{ case(inputs.ccache-key == 'release',
                    case(startsWith(inputs.toolkit, 'cuda'),
                         '300MB',
@@ -117,24 +138,49 @@ runs:
                         runner.os == 'macOS' && inputs.toolkit == 'metal', '300MB',
                         '200MB'))
           }}
-        save: ${{ !startsWith(github.ref, 'refs/pull/') && (inputs.ccache-save != 'false') }}
-        # ccache-action bug: running "apt-get update" fails on large arm runner.
-        update-package-index: false
+      run: |
+        brew install ccache
+        ccache --set-config=cache_dir="$GITHUB_WORKSPACE/.ccache"
+        ccache --set-config=max_size="$MAX_SIZE"
+        ccache --set-config=compression=true
+        ccache --set-config=compiler_check=content
+        ccache -p
+
+    - name: Make the ccache keys
+      id: ccache-keys
+      if: runner.os == 'macOS' && inputs.use-ccache == 'true'
+      shell: bash
+      env:
+        PREFIX: ccache-${{ inputs.ccache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.ccache-toolkit || inputs.toolkit }}-
+        FALLBACK: ${{ inputs.ccache-fallback }}
+      run: |
+        {
+          echo "restore=$PREFIX$GITHUB_SHA"
+          echo "save=$PREFIX$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "restore-keys<<EOF"
+          echo "$PREFIX"
+          if [ -n "$FALLBACK" ]; then echo "$FALLBACK"; fi
+          echo "EOF"
+        } | tee -a "$GITHUB_OUTPUT"
+
+    - name: Restore the ccache files
+      # This action only restores the cache. The workflow saves it with
+      # actions/cache/save and the key in the ccache-save-key output.
+      if: runner.os == 'macOS' && inputs.use-ccache == 'true' && env.CI_ACTIONS_CACHE != 'off'
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ${{ steps.ccache-keys.outputs.restore }}
+        restore-keys: ${{ steps.ccache-keys.outputs.restore-keys }}
 
     - name: Cache JIT-compiled CUDA kernels
       if: runner.os == 'Linux' && startsWith(inputs.toolkit, 'cuda')
-      uses: actions/cache@v5.1.0
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
       with:
         path: /tmp/mlx-ptx-cache
         key: >-
           ptx-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolkit }}-
-          ${{ hashFiles('mlx/backend/cuda/device/**') }} -
-          ${{ hashFiles('mlx/backend/cuda/quantized/qmm/**') }} -
-          ${{ hashFiles('mlx/backend/cuda/gemms/gather_gemm.*') }} -
-          ${{ hashFiles('mlx/backend/cuda/indexing.*') }}
-          ${{ hashFiles('mlx/backend/cuda/jit_module.*') }}
-          ${{ hashFiles('mlx/backend/cuda/hadamard.*') }}
-          ${{ hashFiles('mlx/backend/cuda/slicing.*') }}
+          ${{ hashFiles('mlx/backend/cuda/**') }}
 
     - name: Setup Python venv
       if: runner.os != 'Windows'
@@ -151,6 +197,13 @@ runs:
         if ${{ startsWith(inputs.toolkit, 'cuda') }} ; then
           echo MLX_PTX_CACHE_DIR=/tmp/mlx-ptx-cache >> $GITHUB_ENV
         fi
+
+    - name: Install Ninja on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        uv pip install --python .venv/bin/python --only-binary=:all: 'ninja==1.13.2'
+        .venv/bin/ninja --version
 
     - name: Setup Python venv (Windows)
       if: runner.os == 'Windows'

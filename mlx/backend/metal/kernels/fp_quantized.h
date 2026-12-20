@@ -18,7 +18,7 @@ MLX_MTL_CONST int SIMD_SIZE = 32;
 MLX_MTL_CONST int QUAD_SIZE = 4;
 
 template <int wsize = 8, int bits = 4>
-inline constexpr short get_pack_factor() {
+inline constexpr short get_fp_pack_factor() {
   return wsize / bits;
 }
 
@@ -154,8 +154,8 @@ template <
     short tgp_size,
     short group_size,
     short bits>
-struct QuantizedBlockLoader {
-  MLX_MTL_CONST short pack_factor = get_pack_factor<8, bits>();
+struct FPQuantizedBlockLoader {
+  MLX_MTL_CONST short pack_factor = get_fp_pack_factor<8, bits>();
   MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack();
   MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
   MLX_MTL_CONST short n_reads =
@@ -185,7 +185,7 @@ struct QuantizedBlockLoader {
   const device uint8_t* src;
   const device uint8_t* scales;
 
-  QuantizedBlockLoader(
+  FPQuantizedBlockLoader(
       const device uint8_t* src_,
       const device uint8_t* scales_,
       const int src_ld_,
@@ -225,7 +225,7 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    if (bi >= src_tile_dim.y) {
+    if (bi >= src_tile_dim.y || bj * pack_factor >= src_tile_dim.x) {
       for (int i = 0; i < n_reads * pack_factor; i++) {
         dst[i] = T(0);
       }
@@ -234,8 +234,14 @@ struct QuantizedBlockLoader {
 
     float scale = float(dequantize_scale<T, group_size>(*scales));
     for (int i = 0; i < n_reads; i++) {
-      dequantize<T, bits>(
-          src[i * bytes_per_pack], scale, dst + i * pack_factor);
+      if ((bj + i) * pack_factor < src_tile_dim.x) {
+        dequantize<T, bits>(
+            src[i * bytes_per_pack], scale, dst + i * pack_factor);
+      } else {
+        for (int p = 0; p < pack_factor; p++) {
+          dst[i * pack_factor + p] = T(0);
+        }
+      }
     }
   }
 
@@ -354,7 +360,7 @@ METAL_FUNC void fp_qmv_quad_impl(
     uint quad_gid [[quadgroup_index_in_threadgroup]],
     uint quad_lid [[thread_index_in_quadgroup]]) {
   constexpr int quads_per_simd = SIMD_SIZE / QUAD_SIZE;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
+  constexpr int pack_factor = get_fp_pack_factor<32, bits>();
   constexpr int values_per_thread = D / QUAD_SIZE;
   constexpr int steps_per_thread =
       values_per_thread < group_size ? 1 : values_per_thread / group_size;
@@ -410,7 +416,8 @@ template <
     int bits,
     bool has_global_scale,
     bool partial_rows = false,
-    int results_per_simdgroup = 4>
+    int results_per_simdgroup = 4,
+    bool allow_aligned_tail = false>
 METAL_FUNC void fp_qmv_fast_impl(
     const device uint32_t* w,
     const device uint8_t* scales,
@@ -424,7 +431,7 @@ METAL_FUNC void fp_qmv_fast_impl(
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int packs_per_thread = 2;
   constexpr int num_simdgroups = 2;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
+  constexpr int pack_factor = get_fp_pack_factor<32, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack<32>();
   constexpr int values_per_thread = pack_factor * packs_per_thread;
   constexpr int block_size = values_per_thread * SIMD_SIZE;
@@ -456,7 +463,10 @@ METAL_FUNC void fp_qmv_fast_impl(
   x += tid.x * in_vec_size + simd_lid * values_per_thread;
   y += tid.x * out_vec_size + out_row;
 
-  for (int k = 0; k < in_vec_size; k += block_size) {
+  const int full_size = allow_aligned_tail
+      ? (in_vec_size / block_size) * block_size
+      : in_vec_size;
+  for (int k = 0; k < full_size; k += block_size) {
     load_vector<T, U, values_per_thread>(x, x_thread);
 
     for (int row = 0; row < results_per_simdgroup; row++) {
@@ -474,6 +484,24 @@ METAL_FUNC void fp_qmv_fast_impl(
     ws += block_size * bytes_per_pack / pack_factor;
     scales += block_size / group_size;
     x += block_size;
+  }
+
+  if constexpr (allow_aligned_tail) {
+    // K is group-aligned: every active lane owns a complete packed vector.
+    const int tail_values = in_vec_size - full_size;
+    if (int(simd_lid) * values_per_thread < tail_values) {
+      load_vector<T, U, values_per_thread>(x, x_thread);
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        int src = row;
+        if constexpr (partial_rows) {
+          src = min(row, last_row);
+        }
+        const device uint8_t* wl = ws + src * in_vec_size_w;
+        const device uint8_t* sl = scales + src * in_vec_size_g;
+        U scale = dequantize_scale<U, group_size>(sl[0]);
+        result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, scale);
+      }
+    }
   }
 
   float inv_scale_enc = 1.0f;
@@ -508,7 +536,7 @@ METAL_FUNC void fp_qmv_impl(
   constexpr int num_simdgroups = 2;
   constexpr int results_per_simdgroup = 4;
   constexpr int packs_per_thread = 1;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
+  constexpr int pack_factor = get_fp_pack_factor<32, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack<32>();
 
   constexpr int values_per_thread = pack_factor * packs_per_thread;
@@ -675,7 +703,7 @@ METAL_FUNC void fp_qmv_wide_impl(
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int num_simdgroups = 2;
   constexpr int results_per_simdgroup = SIMD_SIZE / k_lanes;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
+  constexpr int pack_factor = get_fp_pack_factor<32, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack<32>();
   constexpr int nf4 = group_size / 4; // float4 lanes per quant group
 
@@ -800,7 +828,7 @@ METAL_FUNC void fp_qvm_impl(
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int num_simdgroups = 2;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
+  constexpr int pack_factor = get_fp_pack_factor<32, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack();
 
   constexpr int tn = group_size / pack_factor;
@@ -930,7 +958,7 @@ METAL_FUNC void fp_qmm_t_impl(
 
   constexpr int WM = 2;
   constexpr int WN = 2;
-  constexpr int pack_factor = get_pack_factor<8, bits>();
+  constexpr int pack_factor = get_fp_pack_factor<8, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack();
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
@@ -944,7 +972,7 @@ METAL_FUNC void fp_qmm_t_impl(
   using loader_w_t = metal::conditional_t<
       metal::is_same_v<TW, half> && (bits == 4),
       Fp4HalfLoader<BN, BK, BK_padded, WM * WN * SIMD_SIZE, group_size>,
-      QuantizedBlockLoader<
+      FPQuantizedBlockLoader<
           T,
           BN,
           BK,
@@ -1089,7 +1117,7 @@ METAL_FUNC void fp_qmm_n_impl(
 
   constexpr int WM = 2;
   constexpr int WN = 2;
-  constexpr int pack_factor = get_pack_factor<8, bits>();
+  constexpr int pack_factor = get_fp_pack_factor<8, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack();
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
@@ -1100,7 +1128,7 @@ METAL_FUNC void fp_qmm_n_impl(
       BlockMMA<T, T, BM, BN, BK, WM, WN, false, false, BK_padded, BN_padded>;
   using loader_x_t = mlx::steel::
       BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE, 1, 4>;
-  using loader_w_t = QuantizedBlockLoader<
+  using loader_w_t = FPQuantizedBlockLoader<
       T,
       BK,
       BN,
@@ -2075,6 +2103,66 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
 }
 
 template <typename T, int group_size, int bits, bool has_global_scale = false>
+[[kernel]] void fp_gather_qmv_fast_tail(
+    const device uint32_t* w,
+    const device uint8_t* scales,
+    const device float* global_scale,
+    const device T* x,
+    const device uint32_t* lhs_indices,
+    const device uint32_t* rhs_indices,
+    device T* y,
+    const constant int& in_vec_size,
+    const constant int& out_vec_size,
+    const constant int& x_batch_ndims,
+    const constant int* x_shape,
+    const constant int64_t* x_strides,
+    const constant int& w_batch_ndims,
+    const constant int* w_shape,
+    const constant int64_t* w_strides,
+    const constant int64_t* s_strides,
+    const constant int& batch_ndims,
+    const constant int* batch_shape,
+    const constant int64_t* lhs_strides,
+    const constant int64_t* rhs_strides,
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  int M = x_shape[x_batch_ndims];
+  adjust_matrix_offsets<has_global_scale>(
+      x,
+      w,
+      scales,
+      global_scale,
+      lhs_indices,
+      rhs_indices,
+      y,
+      out_vec_size * M,
+      batch_ndims,
+      batch_shape,
+      lhs_strides,
+      rhs_strides,
+      x_batch_ndims,
+      x_shape,
+      x_strides,
+      w_batch_ndims,
+      w_shape,
+      w_strides,
+      s_strides,
+      tid);
+  fp_qmv_fast_impl<T, group_size, bits, has_global_scale, false, 4, true>(
+      w,
+      scales,
+      global_scale,
+      x,
+      y,
+      in_vec_size,
+      out_vec_size,
+      tid,
+      simd_gid,
+      simd_lid);
+}
+
+template <typename T, int group_size, int bits, bool has_global_scale = false>
 [[kernel]] void fp_gather_qmv(
     const device uint32_t* w,
     const device uint8_t* scales,
@@ -2314,7 +2402,7 @@ template <
   (void)lid;
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
-  constexpr int pack_factor = get_pack_factor<8, bits>();
+  constexpr int pack_factor = get_fp_pack_factor<8, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack();
   using TW =
       metal::conditional_t<use_fp4_half_loader<T, group_size, bits>(), half, T>;
@@ -2464,7 +2552,7 @@ template <
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
-  constexpr int pack_factor = get_pack_factor<8, bits>();
+  constexpr int pack_factor = get_fp_pack_factor<8, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int BN_padded = (BN + 16 / sizeof(T));
@@ -2483,7 +2571,7 @@ template <
       transpose ? BK_padded : BN_padded>;
   using loader_x_t =
       mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = QuantizedBlockLoader<
+  using loader_w_t = FPQuantizedBlockLoader<
       T,
       transpose ? BN : BK,
       transpose ? BK : BN,

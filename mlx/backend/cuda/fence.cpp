@@ -25,6 +25,8 @@ Fence::Fence(Stream s) {
   fence_ = std::make_shared<FenceImpl>(0, s);
 }
 
+Fence::Fence(Stream s, bool) : Fence(s) {}
+
 void Fence::wait(Stream s, const array&, uint32_t value) {
   auto& f = cast<FenceImpl>();
   if (value == 0) {
@@ -39,6 +41,10 @@ void Fence::wait(Stream s, const array&, uint32_t value) {
     event.set_value(value);
     event.wait();
   }
+}
+
+bool Fence::wait_in_consumer(Stream, const array&, int, uint32_t) {
+  return false;
 }
 
 uint32_t Fence::update(Stream s, const array& a, bool cross_device) {

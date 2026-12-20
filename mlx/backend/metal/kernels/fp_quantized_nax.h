@@ -1769,7 +1769,7 @@ template <
       }
 
       if constexpr (has_global_scale) {
-        if (sg_active) {
+        if (sgp_sm > 0) {
           const float inv_scale_enc =
               global_scale[group] / (F8E4M3_MAX * F4E2M1_MAX);
           STEEL_PRAGMA_UNROLL

@@ -665,7 +665,7 @@ class RingImpl {
       // If a send was completed and we have more data to send then go ahead
       // and send them.
       ibv_wc wc[WC_NUM];
-      int n = conns[lw].poll(WC_NUM, wc);
+      int n = conns[lw].poll_for_guard(WC_NUM, wc);
       guard.check(wc, n);
       for (int i = 0; i < n; i++) {
         int buff = (wc[i].wr_id >> 8) & 0xff;
@@ -740,7 +740,7 @@ class RingImpl {
       // If a recv was completed copy it to the output and if we have more
       // data to fetch post another recv.
       ibv_wc wc[WC_NUM];
-      int n = conns[lw].poll(WC_NUM, wc);
+      int n = conns[lw].poll_for_guard(WC_NUM, wc);
       guard.check(wc, n);
       for (int i = 0; i < n; i++) {
         int buff = (wc[i].wr_id >> 8) & 0xff;

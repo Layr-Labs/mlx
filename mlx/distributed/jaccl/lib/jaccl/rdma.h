@@ -266,6 +266,17 @@ struct Connection {
   }
 
   int poll(int num_completions, ibv_wc* work_completions) const {
+    int n = poll_for_guard(num_completions, work_completions);
+    if (n > 0) {
+      check_completions({work_completions, static_cast<size_t>(n)});
+    } else if (n < 0) {
+      fail("Polling the completion queue failed with error code " +
+           std::to_string(n));
+    }
+    return n;
+  }
+
+  int poll_for_guard(int num_completions, ibv_wc* work_completions) const {
     int n = ibv_poll_cq(completion_queue, num_completions, work_completions);
     if (n > 0) {
       // ProgressGuard checks every completion with the operation name and
@@ -367,7 +378,7 @@ inline int poll(
     }
 
     int n =
-        c.poll(num_completions - completions, work_completions + completions);
+        c.poll_for_guard(num_completions - completions, work_completions + completions);
 
     if (n < 0) {
       return n;

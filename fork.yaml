@@ -40,7 +40,11 @@ def:
         quantized sums in float, walks array destruction without a per-node map,
         erases Python traces across thread caches and rethrows wire failures.
         Retain the global compile-cache entrypoints and fork tests for these contracts.
+        Upstream's new `qmv_loop` takes the fork's `get_affine_pack_factor` name, so the
+        full-AOT library builds; `tests/qmv_unaligned_tests.cpp` runs `affine_qmv` with K
+        off the `qmv_fast` alignment against the CPU for 2 to 8 bits.
       globs:
+        - "tests/qmv_unaligned_tests.cpp"
         - ".github/actions/build-macos/action.yml"
         - ".github/actions/test-array-api/action.yml"
         - ".github/actions/test-macos/action.yml"

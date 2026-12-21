@@ -61,7 +61,8 @@ TEST_CASE("NAX affine K-split split-K and direct staged routes") {
       ", MLX_QMV_BATCH_INVARIANT=",
       env::qmv_batch_invariant());
 
-  // Route 1: split-K NAX staged (M in 8..16, N=2048, K=2048, biases present).
+  // Route 1: split-K NAX staged (M in 8..16, N=2048, K=896, biases present).
+  // K stays below 1024, from which v0.33 serves these rows with qmv_nax.
   // Route 2: direct qmm_nax staged (M in 13..16, N=K=4160 = 65*64 so
   // K % 64 == 0, K % 128 != 0, vector_limit = 13/12, split_k = 1).
   struct Shape {
@@ -70,7 +71,7 @@ TEST_CASE("NAX affine K-split split-K and direct staged routes") {
     std::vector<int> rows;
   };
   std::vector<Shape> shapes = {
-      {2048, 2048, {8, 12, 16, 17}},
+      {2048, 896, {8, 12, 16, 17}},
       {4160, 4160, {13, 16, 17}},
   };
 
@@ -148,8 +149,8 @@ TEST_CASE("NAX affine K-split split-K and direct staged routes") {
             // MLX_QMV_BATCH_INVARIANT=1), the direct staged route (N=K=4160,
             // M >= 13) uses the identical unsplit staged kernel for M <= 16
             // and M = 17, so prefix rows must match bitwise. On NAX with
-            // !MLX_QMV_BATCH_INVARIANT, split-K (N=K=2048) also keeps the same
-            // split_k and unsplit staged loop across M=8..17.
+            // !MLX_QMV_BATCH_INVARIANT, split-K (N=2048, K=896) also keeps the
+            // same split_k and unsplit staged loop across M=8..17.
             if (shape.N == 4160 ||
                 (has_nax && !env::qmv_batch_invariant() && shape.N == 2048)) {
               CHECK(same_bytes(actual, expected_rows));

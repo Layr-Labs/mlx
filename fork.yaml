@@ -171,8 +171,10 @@ def:
         the routes do not change. `tests/qmv_batch_invariant_tests.cpp` compares each window
         of rows with the same rows in a larger launch at GLM and Qwen tensor-parallel shapes,
         for affine and NVFP4 weights with bfloat16 and float32 inputs. The tests binary runs
-        it without the switch (up to 5 rows), and the `qmv_batch_invariant` ctest entry, which
-        Fork Tests runs, runs it with the switch (every count below the limit).
+        it without the switch, below the rows that v0.33.0 can serve with `qmv_mma` or
+        `qmv_nax` (2 or 3 rows of affine weights, up to 5 of NVFP4), and the
+        `qmv_batch_invariant` ctest entry, which Fork Tests runs, runs it with the switch
+        (every count below the limit).
       globs:
         - "mlx/utils.h"
         - "mlx/backend/metal/quantized.cpp"
@@ -225,7 +227,9 @@ def:
         The allocator makes no fixed heap on a virtual GPU (the GitHub-hosted runner), so the
         cases check the heap charge and heap use that match the device. The registration cases
         fill one residency set with a page first, so that the injected failure of a new set is
-        reached with or without the heap in set 0.
+        reached with or without the heap in set 0. Upstream #4883 does not wire caller-owned
+        pages, so the two foreign registration cases check that a wrapper makes no residency
+        set and keeps the allocator counters, with the failure injected.
         When the device has no residency sets (`ResidencySets::enabled()` is false: no Metal 3
         GPU family or macOS before 15, as on the virtual GPU of the hosted runner), the path
         these cases test does not exist. They then print the reason and exit with 77, which
@@ -533,8 +537,9 @@ def:
         gets the same order with a pass of its own for each wait (`end_encoding()` before the
         dispatch, `end_encoding(true)` after it). The fork keeps the wait in the current pass,
         so a wait adds no encoder boundary; `end_encoding(true)` stays available and waits as
-        `wait_for_all_pending` does. Fence waits use the value that the producer's update
-        returned, as upstream does since
+        `wait_for_all_pending` does. Upstream's test of a spin wait retried after an
+        allocation failure accepts that barrier in place of a fence wait. Fence waits use the
+        value that the producer's update returned, as upstream does since
         [ml-explore/mlx#4552](https://github.com/ml-explore/mlx/pull/4552).
       globs:
         - "mlx/fence.h"
@@ -551,6 +556,7 @@ def:
         - "mlx/backend/cuda/fence.cpp"
         - "mlx/utils.h"
         - "docs/src/usage/environment_variables.rst"
+        - "tests/alloc_failure_tests.cpp"
     - title: "Cheaper custom-kernel launches and graph bookkeeping"
       description: |
         Host time only: generated sources, kernel names, buffers and dispatch order do not
@@ -638,7 +644,8 @@ def:
           4,096 `(fp8_e4m3, fp4_e2m1)` pairs), guarded by `K > 0`, `K % 32 == 0`, and
           16B `wl` / 2B `scales` alignment checks.
         - `tests/nax_quantized_kernel_tests.cpp` logs GPU architecture and NAX status,
-          covers M5-routed affine K-split (split-K and direct staged, asserting bitwise
+          covers M5-routed affine K-split (split-K at K = 896, below the K from which
+          v0.33.0 takes `affine_qmv_nax`, and direct staged, asserting bitwise
           prefix parity when K-split is off and bitwise K-split dispatch on NAX when
           `MLX_NAX_KSPLIT=1` via the `nax_ksplit_enabled` ctest entry), unbatched/batched
           double-buffered NVFP4 GEMM, `6 <= M <= 8` peeled QMV, NVFP4 MoE gather

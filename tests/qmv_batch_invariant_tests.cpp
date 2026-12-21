@@ -38,6 +38,21 @@ int qmv_batch_limit(int K, int N) {
   return small ? 18 : (medium ? 12 : 10);
 }
 
+// The first row count that can take qmv_mma or qmv_nax without the switch
+// (use_qmv_mma in backend/metal/quantized.cpp): the 4-bit affine weights here
+// from 3 or 4 rows, the floating-point modes from 6.
+int mma_rows(const std::string& mode) {
+  if (mode != "affine") {
+    return 6;
+  }
+  auto& d = metal::device(Device::gpu);
+  bool ultra = d.get_architecture().back() == 'd';
+  if (metal::is_nax_available() || ultra || d.get_architecture_gen() >= 15) {
+    return 4;
+  }
+  return 3;
+}
+
 struct Weights {
   std::string mode;
   int group_size;
@@ -127,11 +142,10 @@ TEST_CASE("quantized matmul rows keep their bits below the vector limit") {
       {1024, 4096}};
   for (auto [N, K] : shapes) {
     // With the switch, every row count below the vector limit. Without it,
-    // up to 5 rows: from 6 rows other kernels can serve some shapes
-    // (qmv_mma from 6 rows, the NAX split-K from 8 rows).
+    // the rows below those that qmv_mma or qmv_nax can serve (mma_rows).
     int limit = qmv_batch_limit(K, N);
-    int count = invariant ? limit - 1 : std::min(5, limit - 1);
     for (auto mode : {"affine", "nvfp4"}) {
+      int count = invariant ? limit - 1 : std::min(mma_rows(mode), limit) - 1;
       auto q = weights(mode, N, K, N + K);
       for (auto dtype : {bfloat16, float32}) {
         CAPTURE(N);

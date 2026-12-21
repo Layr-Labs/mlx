@@ -526,15 +526,28 @@ TEST_CASE("an allocation failure in eval does not leak an active task") {
 namespace {
 
 constinit thread_local id spin_encoder = nullptr;
+constinit thread_local id barrier_encoder = nullptr;
+constinit thread_local bool spin_after_barrier = false;
 constinit thread_local int n_spin_encoders = 0;
 constinit thread_local int n_spin_encoders_without_wait = 0;
 constinit IMP original_dispatch = nullptr;
+constinit IMP original_barrier = nullptr;
 constinit IMP original_spin_end = nullptr;
 
+void recording_barrier(id self, SEL sel, NS::UInteger scope) {
+  barrier_encoder = self;
+  reinterpret_cast<void (*)(id, SEL, NS::UInteger)>(original_barrier)(
+      self, sel, scope);
+}
+
+// The fork keeps the spin in the current pass: a barrier orders it after the
+// earlier dispatches of the pass, and fences after the other pending passes.
 void recording_dispatch(id self, SEL sel, MTL::Size grid, MTL::Size group) {
   if (grid.width == 1 && grid.height == 1 && grid.depth == 1) {
     spin_encoder = self;
+    spin_after_barrier = barrier_encoder == self;
   }
+  barrier_encoder = nullptr;
   reinterpret_cast<void (*)(id, SEL, MTL::Size, MTL::Size)>(original_dispatch)(
       self, sel, grid, group);
 }
@@ -544,7 +557,8 @@ void recording_spin_end(id self, SEL sel) {
     spin_encoder = nullptr;
     ++n_spin_encoders;
     auto waits = std::span(fence_waits.data(), n_fence_waits);
-    if (std::ranges::none_of(
+    if (!spin_after_barrier &&
+        std::ranges::none_of(
             waits, [self](const FenceWait& w) { return w.encoder == self; })) {
       ++n_spin_encoders_without_wait;
     }
@@ -555,6 +569,7 @@ void recording_spin_end(id self, SEL sel) {
 struct RecordingSpins {
   RecordingFences fences;
   Method dispatch;
+  Method barrier;
   Method end;
   RecordingSpins() {
     auto queue = NS::TransferPtr(
@@ -565,14 +580,18 @@ struct RecordingSpins {
     encoder->endEncoding();
     dispatch =
         RecordingFences::find(cls, "dispatchThreads:threadsPerThreadgroup:");
+    barrier = RecordingFences::find(cls, "memoryBarrierWithScope:");
     end = RecordingFences::find(cls, "endEncoding");
     original_dispatch = method_setImplementation(
         dispatch, reinterpret_cast<IMP>(&recording_dispatch));
+    original_barrier = method_setImplementation(
+        barrier, reinterpret_cast<IMP>(&recording_barrier));
     original_spin_end = method_setImplementation(
         end, reinterpret_cast<IMP>(&recording_spin_end));
   }
   ~RecordingSpins() {
     method_setImplementation(dispatch, original_dispatch);
+    method_setImplementation(barrier, original_barrier);
     method_setImplementation(end, original_spin_end);
   }
 };

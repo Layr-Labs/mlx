@@ -370,6 +370,50 @@ void failure_case(const std::string& mode, size_t page) {
     settled(baseline);
   }
 }
+// Upstream #4883 does not wire caller-owned pages, so a foreign wrapper makes
+// no residency set and the injected failure of that path is never reached.
+void foreign_unwired_case(const std::string& mode, size_t page) {
+  const bool capped = mode.find("ordinary") == std::string::npos;
+  auto& device = metal::device(Device::gpu);
+  auto& sets = device.residency_sets();
+  (void)snapshot(); // initialize allocator and its fixed heap
+  if (capped) {
+    install_process_allocation_cap(8 << 20);
+  }
+  const auto baseline = capped ? snapshot().charged_bytes : 0;
+  set_cache_limit(0);
+  set_wired_limit(8 << 20);
+  sets.set_max_bytes_per_set(page);
+  const auto wired = sets.wired_size();
+  const auto resources = get_num_resources();
+  const auto active = get_active_memory();
+  void* pages = mmap(
+      nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  require(pages != MAP_FAILED, "foreign map failed");
+  {
+    Intercept registration(
+        device.mtl_device(),
+        "newResidencySetWithDescriptor:error:",
+        reinterpret_cast<IMP>(fail_residency));
+    original_residency = registration.previous;
+    auto buffer = a::make_buffer(pages, page);
+    require(buffer.ptr() != nullptr, "foreign wrapper refused");
+    require(sets.wired_size() == wired, "foreign wrapper was wired");
+    require(
+        get_num_resources() == resources + 1 &&
+            get_active_memory() == active + page,
+        "foreign wrapper not counted");
+    a::release(buffer);
+  }
+  require(
+      get_num_resources() == resources && get_active_memory() == active,
+      "foreign wrapper changed allocator counters");
+  if (capped) {
+    settled(baseline);
+  }
+  require(munmap(pages, page) == 0, "foreign pages lost ownership");
+}
+
 // Capped backing is owned no-copy VM. Pages first written by the GPU must
 // still be charged to this process, or the OS cannot see the model's memory.
 size_t physical_footprint() {
@@ -448,6 +492,10 @@ int main(int argc, char** argv) {
       std::cout << "SKIP " << mode
                 << ": residency sets are disabled on this device\n";
       return 77;
+    } else if (
+        mode.find("registration-") == 0 &&
+        mode.find("foreign") != std::string::npos) {
+      foreign_unwired_case(mode, page);
     } else if (mode.find("registration-") == 0 || mode == "nil-foreign") {
       failure_case(mode, page);
     } else if (mode == "late") {

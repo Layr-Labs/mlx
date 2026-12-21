@@ -2862,8 +2862,9 @@ void dispatch_qmm_t(
   auto mode = quantization_mode_to_string(qmode);
 
   const bool vector_rows = env::qmv_batch_invariant() && M < vector_limit;
-  // For few rows use qmv_mma when N/K is large enough.
-  if (!vector_rows && non_batched && (M <= 16) &&
+  // Keep the affine reduction order used before 0.33 for speculative decoding.
+  if (qmode != QuantizationMode::Affine && !vector_rows && non_batched &&
+      (M <= 16) &&
       use_qmv_mma(x, w, scales, qmode, group_size, bits, M, N, K, d)) {
     qmv_mma(
         x,

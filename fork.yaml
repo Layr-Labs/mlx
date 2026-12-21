@@ -51,6 +51,12 @@ def:
         - ".github/scripts/check_stream_args.py"
         - ".github/scripts/build-sanitizer-tests.sh"
         - ".github/workflows/actions.lock"
+    - title: "Affine short-row dispatch"
+      description: |
+        Keep the pre-0.33 affine reduction order for short rows. The new
+        affine MMA path changes draft acceptance during speculative decoding.
+      globs:
+        - "mlx/backend/metal/quantized.cpp"
     - title: "Metal graph verification in SwiftPM"
       description: |
         SwiftPM release builds set `MLX_METAL_RELEASE` to omit the debug allocation

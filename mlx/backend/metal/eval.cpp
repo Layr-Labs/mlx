@@ -72,7 +72,7 @@ void eval(array& arr, bool needs_fence) {
     }
   }
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
   encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
 #endif
 

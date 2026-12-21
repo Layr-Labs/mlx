@@ -51,6 +51,15 @@ def:
         - ".github/scripts/check_stream_args.py"
         - ".github/scripts/build-sanitizer-tests.sh"
         - ".github/workflows/actions.lock"
+    - title: "Metal graph verification in SwiftPM"
+      description: |
+        SwiftPM release builds set `MLX_METAL_RELEASE` to omit the debug allocation
+        registry and per-primitive graph scan. Debug builds keep both checks.
+        This leaves other assertions and the class layouts unchanged.
+      globs:
+        - "mlx/backend/metal/allocator.cpp"
+        - "mlx/backend/metal/device.cpp"
+        - "mlx/backend/metal/eval.cpp"
     - title: "Metal eval: use-after-free with mid-eval synchronization"
       description: |
         `gpu::eval` captured the `MTL::CommandBuffer*` before `eval_gpu` ran and attached the

@@ -489,7 +489,7 @@ void CommandEncoder::set_input_array(
   if (all_inputs_.insert(a.buffer().ptr())) {
     buffer_sizes_ += a.data_size();
   }
-#ifndef NDEBUG
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
   if (a.data_shared_ptr()->is_owned()) {
     registered_data_ptrs_.push_back(a.buffer().raw_ptr());
   }
@@ -513,7 +513,7 @@ void CommandEncoder::set_output_array(
 
 void CommandEncoder::register_output_array(const array& a) {
   all_outputs_.insert(a.buffer().ptr());
-#ifndef NDEBUG
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
   if (a.data_shared_ptr()->is_owned()) {
     registered_data_ptrs_.push_back(a.buffer().raw_ptr());
   }
@@ -662,7 +662,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   concurrent_outputs_.clear();
   all_inputs_.clear();
   all_outputs_.clear();
-#ifndef NDEBUG
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
   registered_data_ptrs_.clear();
 #endif
 }

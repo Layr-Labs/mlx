@@ -381,7 +381,7 @@ Buffer MetalAllocator::malloc(size_t size) {
   }
 
   Buffer buffer(static_cast<void*>(buf));
-#ifndef NDEBUG
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
   track_allocation(buffer.raw_ptr(), size);
 #endif
   return buffer;
@@ -398,7 +398,7 @@ void MetalAllocator::free(Buffer buffer) {
     return;
   }
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
   untrack_allocation(buffer.raw_ptr());
 #endif
 

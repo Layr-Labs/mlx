@@ -57,6 +57,26 @@ auto get_qmm_nax_kernel_wrapped(
   return get_qmm_nax_kernel(d, name, template_def, mode);
 }
 
+template <typename... Args>
+auto get_qmm_nax_kernel_wrapped_fc(
+    metal::Device& d,
+    const std::string& name,
+    const std::string& hash_name,
+    const metal::MTLFCList& func_consts,
+    const std::string& func,
+    const std::string& mode,
+    const std::string& type,
+    int group_size,
+    int bits,
+    Args... args) {
+  std::string template_def;
+  std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
+  template_def = get_template_definition(
+      name, fname, type, group_size, bits, std::forward<Args>(args)...);
+  return get_qmm_nax_kernel(
+      d, name, template_def, mode, hash_name, func_consts);
+}
+
 inline array
 ensure_row_contiguous(const array& x, metal::Device& d, const Stream& s) {
   if (!x.flags().row_contiguous) {
@@ -247,7 +267,9 @@ void quantize_impl(
     Stream s) {
   auto& w_pre = inputs[0];
   auto& out = outputs[0];
-  out.set_data(allocator::malloc(out.nbytes()));
+  if (w_pre.size() == 0) {
+    return;
+  }
 
   auto& d = metal::device(s.device);
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -269,10 +291,8 @@ void quantize_impl(
     compute_encoder.set_output_array(out, 3);
   } else {
     auto& scales = outputs[1];
-    scales.set_data(allocator::malloc(scales.nbytes()));
     if (has_biases) {
       auto& biases = outputs[2];
-      biases.set_data(allocator::malloc(biases.nbytes()));
       compute_encoder.set_output_array(biases, 3);
     } else if (has_global_scale) {
       compute_encoder.set_input_array(inputs[1], 3);
@@ -286,6 +306,7 @@ void quantize_impl(
                                 : get_type_string(w_pre.dtype());
   auto mode_string = quantization_mode_to_string(mode);
   std::string kname;
+  kname.reserve(64);
   concatenate(
       kname,
       mode_string + (dequantize ? "_dequantize" : "_quantize"),
@@ -294,10 +315,8 @@ void quantize_impl(
       "_gs_",
       group_size,
       "_b_",
-      bits);
-  if (!has_biases) {
-    concatenate(kname, "_hgs_", has_global_scale ? "true" : "false");
-  }
+      bits,
+      has_global_scale ? "_hgs_1" : "_hgs_0");
   auto kernel = get_quantized_kernel_wrapped(
       d,
       kname,
@@ -335,8 +354,10 @@ auto quantize_input(
       array(wq_shape, uint32, nullptr, {}),
       array(scales_shape, uint8, nullptr, {})};
   auto& compute_encoder = metal::get_command_encoder(s);
-  compute_encoder.add_temporary(outputs[0]);
-  compute_encoder.add_temporary(outputs[1]);
+  for (auto& out : outputs) {
+    out.set_data(allocator::malloc(out.nbytes()));
+    compute_encoder.add_temporary(out);
+  }
   quantize_impl(inputs, outputs, mode, group_size, bits, false, s);
   return std::make_tuple(outputs[0], outputs[1]);
 }
@@ -368,8 +389,7 @@ void fp_quantize_dequantize(
       group_size,
       "_b_",
       bits,
-      "_hgs_",
-      global_scale ? "true" : "false");
+      global_scale ? "_hgs_1" : "_hgs_0");
   auto kernel = get_quantized_kernel_wrapped(
       d,
       kname,
@@ -509,9 +529,9 @@ void qmv(
       group_size,
       "_b_",
       bits,
+      global_scale ? "_hgs_1" : "_hgs_0",
       B > 1 ? "_batch_1" : "_batch_0",
       partial_rows ? "_pr_1" : "_pr_0",
-      global_scale ? "_hgs_1" : "_hgs_0",
       "_r_",
       results_per_simdgroup);
   auto kernel = get_quantized_kernel_wrapped(
@@ -522,9 +542,9 @@ void qmv(
       type_string,
       group_size,
       bits,
+      global_scale.has_value(),
       B > 1,
       partial_rows,
-      global_scale.has_value(),
       results_per_simdgroup);
 
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -559,6 +579,7 @@ void qmv_wide(
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array& out,
     int group_size,
     int bits,
@@ -602,6 +623,7 @@ void qmv_wide(
       group_size,
       "_b_",
       bits,
+      global_scale ? "_hgs_1" : "_hgs_0",
       "_nv_",
       vecs_per_tg,
       "_kl_",
@@ -615,6 +637,7 @@ void qmv_wide(
       type_string,
       group_size,
       bits,
+      global_scale.has_value(),
       vecs_per_tg,
       k_lanes,
       batched);
@@ -622,12 +645,14 @@ void qmv_wide(
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
 
-  int c = 0;
-  compute_encoder.set_input_array(w, c++);
-  compute_encoder.set_input_array(scales, c++);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
   if (biases) {
-    compute_encoder.set_input_array(*biases, c++);
+    compute_encoder.set_input_array(*biases, 2);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, 2);
   }
+  int c = 3;
   compute_encoder.set_input_array(x, c++);
   compute_encoder.set_output_array(out, c++);
   compute_encoder.set_bytes(K, c++);
@@ -643,14 +668,25 @@ inline bool use_qmv_mma(
     const array& w,
     const array& scales,
     QuantizationMode mode,
+    int group_size,
+    int bits,
     int M,
     int N,
     int K,
     metal::Device& d) {
-  if (K % 128 != 0) {
-    return false;
+  bool nax = metal::is_nax_available();
+  bool affine = mode == QuantizationMode::Affine;
+  // affine_qmv_mma beats qmv from 3 rows on gen 13 and 14 GPUs (4 on their
+  // Ultras) and qmv_wide from 4 rows on gen 15 and above. 4-bit
+  // affine_qmv_nax from 4 rows; the other paths from 6.
+  bool ultra = d.get_architecture().back() == 'd';
+  int min_rows = 6;
+  if (affine && !nax) {
+    min_rows = (ultra || d.get_architecture_gen() >= 15) ? 4 : 3;
+  } else if (affine && bits == 4) {
+    min_rows = 4;
   }
-  if (mode == QuantizationMode::Affine) {
+  if ((M < min_rows) || (K % 128 != 0)) {
     return false;
   }
   // Require aligned vector load.
@@ -659,21 +695,52 @@ inline bool use_qmv_mma(
     return false;
   }
   // Route for large K/N.
-  if (metal::is_nax_available()) {
-    return (env::enable_tf32() || x.dtype() != float32) && (N >= 2048) &&
-        (K >= 2048) && (N % 32 == 0);
+  if (affine) {
+    if (nax) {
+      // qmv_nax reads affine weights with 3 to 8 bits.
+      return (bits >= 3 && bits != 7) &&
+          (x.dtype() == float16 || x.dtype() == bfloat16) && (N >= 512) &&
+          (K >= 1024) && (N % 32 == 0);
+    } else { // non-nax
+      // qmv_mma reads 2 to 8 bits (not 7).
+      if (bits < 2 || bits == 7) {
+        return false;
+      }
+      // On M3 Ultra and newer, as for fp, only for large layers.
+      if (ultra && d.get_architecture_gen() >= 15) {
+        return (N >= 4096) && (K >= 4096) && (N % 16 == 0);
+      }
+      // Affine pays off from a smaller N * K than fp, and from 2^20 on gen 15+
+      // (M4).
+      int nk_log2 = d.get_architecture_gen() >= 15 ? 20 : 21;
+      return (N >= 512) && (K >= 512) &&
+          (int64_t(N) * K >= (int64_t(1) << nk_log2)) && (N % 16 == 0);
+    }
+  } else { // fp quantization
+    if (nax) {
+      // Below 2048, nvfp4 with few rows is faster on qmv_wide, which runs for
+      // M < 8 or M * N < 16384.
+      bool nvfp4_wide = (mode == QuantizationMode::Nvfp4) &&
+          (M < 8 || (M < 12 && M * N < 16384));
+      int min_size = nvfp4_wide ? 2048 : 1024;
+      return (env::enable_tf32() || x.dtype() != float32) && (N >= min_size) &&
+          (K >= min_size) && (N % 32 == 0);
+    } else { // non-nax
+      if (d.get_architecture().back() == 'd') {
+        return (N >= 4096) && (K >= 4096) && (N % 16 == 0);
+      }
+      return (N >= 512) && (K >= 512) &&
+          (int64_t(N) * K >= (int64_t(1) << 22)) && (N % 16 == 0);
+    }
   }
-  if (d.get_architecture().back() == 'd') {
-    return (N >= 4096) && (K >= 4096) && (N % 16 == 0);
-  }
-  return (N >= 512) && (K >= 512) && (int64_t(N) * K >= (int64_t(1) << 22)) &&
-      (N % 16 == 0);
 }
 
 void qmv_mma(
     const array& x,
     const array& w,
     const array& scales,
+    const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array& out,
     int group_size,
     int bits,
@@ -684,8 +751,25 @@ void qmv_mma(
     const Stream& s,
     const std::string& mode) {
   bool nax = metal::is_nax_available();
-  int wk = nax || d.get_architecture_gen() >= 15 ? 8 : 4;
-  int bn = nax ? 32 : 16;
+  bool affine = (mode == "affine");
+  int wk = 4;
+  int bn = 16;
+  int tm = (M > 8) ? 2 : 1;
+  if (nax) {
+    wk = 8;
+    bn = 32;
+  } else { // non-nax
+    // Affine stays at wk 4 on gen-15+ too (wk 8 was no faster on M4).
+    if (!affine && (d.get_architecture_gen() >= 15)) {
+      wk = 8;
+    }
+    // Below gen 15, affine with one row tile is faster at 32 columns (M2 Pro).
+    if (affine && (d.get_architecture_gen() < 15) && (tm == 1) &&
+        (N % 32 == 0)) {
+      bn = 32;
+    }
+  }
+
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
   kname.reserve(64);
@@ -698,39 +782,65 @@ void qmv_mma(
       group_size,
       "_b_",
       bits,
-      "_wk",
+      global_scale ? "_hgs_1" : "_hgs_0",
+      "_wk_",
       wk,
-      "_bn",
+      "_bn_",
       bn);
   MTL::ComputePipelineState* kernel;
   if (nax) {
     kernel = get_qmm_nax_kernel_wrapped(
-        d, kname, "qmv_nax", mode, type_string, group_size, bits, wk, bn);
+        d,
+        kname,
+        "qmv_nax",
+        mode,
+        type_string,
+        group_size,
+        bits,
+        global_scale.has_value(),
+        wk,
+        bn);
   } else {
-    int tm = M > 8 ? 2 : 1;
-    concatenate(kname, "_tm", tm);
+    concatenate(kname, "_tm_", tm);
     kernel = get_quantized_kernel_wrapped(
-        d, kname, "qmv_mma", mode, type_string, group_size, bits, wk, bn, tm);
+        d,
+        kname,
+        "qmv_mma",
+        mode,
+        type_string,
+        group_size,
+        bits,
+        global_scale.has_value(),
+        wk,
+        bn,
+        tm);
   }
 
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
   compute_encoder.set_input_array(w, 0);
   compute_encoder.set_input_array(scales, 1);
-  compute_encoder.set_input_array(x, 2);
-  compute_encoder.set_output_array(out, 3);
-  compute_encoder.set_bytes(K, 4);
-  compute_encoder.set_bytes(N, 5);
-  compute_encoder.set_bytes(M, 6);
+  if (biases) {
+    compute_encoder.set_input_array(*biases, 2);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, 2);
+  }
+  int c = 3;
+  compute_encoder.set_input_array(x, c++);
+  compute_encoder.set_output_array(out, c++);
+  compute_encoder.set_bytes(K, c++);
+  compute_encoder.set_bytes(N, c++);
+  compute_encoder.set_bytes(M, c++);
   compute_encoder.dispatch_threadgroups(
       MTL::Size(N / bn, 1, 1), MTL::Size(32, wk, 1));
 }
 
-void qvm_split_k(
+void qvm_splitk(
     array x,
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array out,
     int group_size,
     int bits,
@@ -806,27 +916,38 @@ void qvm_split_k(
   kname.reserve(64);
   concatenate(
       kname,
-      mode + "_qvm_split_k_",
+      mode + "_qvm_splitk_",
       type_string,
       "_gs_",
       group_size,
       "_b_",
       bits,
+      global_scale ? "_hgs_1" : "_hgs_0",
       "_spk_",
       split_k);
 
   // Encode and dispatch kernel
   auto kernel = get_quantized_kernel_wrapped(
-      d, kname, "qvm_split_k", mode, type_string, group_size, bits, split_k);
+      d,
+      kname,
+      "qvm_splitk",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      split_k);
 
   compute_encoder.set_compute_pipeline_state(kernel);
 
-  int c = 0;
-  compute_encoder.set_input_array(w, c++);
-  compute_encoder.set_input_array(scales, c++);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
   if (biases) {
-    compute_encoder.set_input_array(*biases, c++);
+    compute_encoder.set_input_array(*biases, 2);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, 2);
   }
+  int c = 3;
   compute_encoder.set_input_array(x, c++);
   compute_encoder.set_output_array(intermediate, c++);
   compute_encoder.set_bytes(split_D, c++);
@@ -891,8 +1012,8 @@ void qvm(
       group_size,
       "_b_",
       bits,
-      B > 1 ? "_batch_1" : "_batch_0",
-      global_scale ? "_hgs" : "");
+      global_scale ? "_hgs_1" : "_hgs_0",
+      B > 1 ? "_batch_1" : "_batch_0");
   auto kernel = get_quantized_kernel_wrapped(
       d,
       kname,
@@ -901,8 +1022,8 @@ void qvm(
       type_string,
       group_size,
       bits,
-      B > 1,
-      global_scale.has_value());
+      global_scale.has_value(),
+      B > 1);
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -923,13 +1044,18 @@ void qvm(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
-bool use_qmm_t_nax_staged(
-    const array& x,
-    bool transpose,
-    bool aligned_n,
-    const std::string& mode) {
-  return transpose && aligned_n && (mode == "affine") &&
+bool use_qmm_t_nax_staged(const array& x, bool transpose, bool aligned_n) {
+  return transpose && aligned_n &&
       (x.dtype() == float16 || x.dtype() == bfloat16) && (x.offset() % 8 == 0);
+}
+
+// Enable 4-way simdgroup K-split in staged NAX affine qmm/qmm_splitk when
+// M <= 16. Suppressed whenever batch-invariant or prefill-row-invariant
+// reduction order is required (with Layr-Labs/mlx#71, pass
+// `allow_ksplit = (ref_rows <= 0)` from `qmm_splitk` -> `qmm` -> `qmm_nax`
+// when `split_k <= 1`).
+inline bool use_qmm_nax_ksplit(bool allow_ksplit = true) {
+  return allow_ksplit && env::nax_ksplit() && !env::qmv_batch_invariant();
 }
 
 void qmm_nax(
@@ -947,7 +1073,8 @@ void qmm_nax(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    bool allow_ksplit = true) {
   int B = out.size() / M / N;
 
   int wm = 2;
@@ -959,8 +1086,9 @@ void qmm_nax(
   int bn = 64;
   int bk = 64;
 
-  bool aligned_n = (N % 64 == 0);
-  if (use_qmm_t_nax_staged(x, transpose, aligned_n, mode)) {
+  bool aligned_n = transpose && (N % bn == 0);
+  bool use_staged = use_qmm_t_nax_staged(x, transpose, aligned_n);
+  if (use_staged) {
     wm = 4;
     wn = 1;
     bm = 64;
@@ -980,53 +1108,57 @@ void qmm_nax(
       group_size,
       "_b_",
       bits,
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn,
-      transpose ? (aligned_n ? "_alN_true" : "_alN_false") : "",
+      global_scale ? "_hgs_1" : "_hgs_0",
+      aligned_n ? "_alN_1" : "_alN_0",
       batched ? "_batch_1" : "_batch_0",
-      global_scale ? "_hgs" : "");
+      "_bm_",
+      bm,
+      "_bn_",
+      bn,
+      "_wm_",
+      wm,
+      "_wn_",
+      wn);
   std::string template_def;
   MTL::ComputePipelineState* kernel;
-  if (transpose) {
-    kernel = get_qmm_nax_kernel_wrapped(
-        d,
-        kname,
-        "qmm_t_nax",
-        mode,
-        type_string,
-        group_size,
-        bits,
-        aligned_n,
-        batched,
-        bm,
-        bk,
-        bn,
-        wm,
-        wn,
-        global_scale.has_value());
+  if (use_staged && mode == "affine") {
+    bool split = use_qmm_nax_ksplit(allow_ksplit);
+    metal::MTLFCList constants = {{&split, MTL::DataType::DataTypeBool, 203}};
+    kernel = get_qmm_nax_kernel_wrapped_fc(
+      d,
+      kname,
+      kname + (split ? "_ksplit_1" : "_ksplit_0"),
+      constants,
+      transpose ? "qmm_t_nax" : "qmm_n_nax",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      aligned_n,
+      batched,
+      bm,
+      bk,
+      bn,
+      wm,
+      wn);
   } else {
     kernel = get_qmm_nax_kernel_wrapped(
-        d,
-        kname,
-        "qmm_n_nax",
-        mode,
-        type_string,
-        group_size,
-        bits,
-        batched,
-        bm,
-        bk,
-        bn,
-        wm,
-        wn);
+      d,
+      kname,
+      transpose ? "qmm_t_nax" : "qmm_n_nax",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      aligned_n,
+      batched,
+      bm,
+      bk,
+      bn,
+      wm,
+      wn);
   }
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
@@ -1036,7 +1168,7 @@ void qmm_nax(
   compute_encoder.set_input_array(scales, c++);
   if (biases) {
     compute_encoder.set_input_array(*biases, c++);
-  } else if (transpose) {
+  } else {
     if (global_scale) {
       compute_encoder.set_input_array(*global_scale, c);
     }
@@ -1051,6 +1183,176 @@ void qmm_nax(
 
   compute_encoder.dispatch_threadgroups(
       MTL::Size(ceildiv(N, bn), ceildiv(M, bm), B), group_dims);
+}
+
+// qmm_int_nax needs about 1.5 output tiles per GPU core (the K split fills the
+// rest), and groups of 64 or more values. Otherwise the fp routes are as fast
+// or faster. Restrict to bfloat16 because affine_quantize_rows stores group
+// means in T hi/lo parts; float16 has only 5 exponent bits (dividing small
+// normal inputs by group_size loses precision in subnormals/zero), while
+// bfloat16 covers ~1e-38..3.4e38.
+bool use_qmm_int_nax(
+    const array& x,
+    int M,
+    int N,
+    int K,
+    int group_size,
+    int bits) {
+  if (!config::get("MLX_ENABLE_INT8_QMM", 0) || !metal::is_nax_available() ||
+      (bits != 4 && bits != 6 && bits != 8) || (group_size < 64) ||
+      (x.dtype() != bfloat16) || (K % 64 != 0) || (N % 64 != 0) ||
+      (x.offset() % 16 != 0)) {
+    return false;
+  }
+  int cores = metal::gpu_core_count();
+  int tiles = (N / 64) * ceildiv(M, 64);
+  return (M >= 32) && (2 * tiles >= 3 * (cores > 0 ? cores : 16));
+}
+
+// Quantizes the groups of x to signed 8 bits for qmm_int_nax. Returns the
+// values and, for each group, the scale and the mean of the dequantized values.
+// The rows are padded to a multiple of row_align.
+std::pair<array, array> quantize_rows_int8(
+    const array& x,
+    int group_size,
+    int bits,
+    int M,
+    int K,
+    int row_align,
+    metal::Device& d,
+    const Stream& s) {
+  auto& compute_encoder = metal::get_command_encoder(s);
+  int rows = ceildiv(M, row_align) * row_align;
+  array x_q({rows, K}, int8, nullptr, {});
+  x_q.set_data(allocator::malloc(x_q.nbytes()));
+  array x_s({rows, 2, K / group_size}, float32, nullptr, {});
+  x_s.set_data(allocator::malloc(x_s.nbytes()));
+  compute_encoder.add_temporaries({x_q, x_s});
+
+  std::string type_string = get_type_string(x.dtype());
+  std::string kname;
+  kname.reserve(64);
+  concatenate(
+      kname,
+      "affine_quantize_rows_",
+      type_string,
+      "_gs_",
+      group_size,
+      "_b_",
+      bits);
+  auto kernel = get_qmm_nax_kernel_wrapped(
+      d, kname, "quantize_rows", "affine", type_string, group_size, bits);
+  compute_encoder.set_compute_pipeline_state(kernel);
+  compute_encoder.set_input_array(x, 0);
+  compute_encoder.set_output_array(x_q, 1);
+  compute_encoder.set_output_array(x_s, 2);
+  compute_encoder.set_bytes(K, 3);
+  // Padded rows are read but their outputs are not stored, so they stay unset
+  int tx = (K / 8 + 31) / 32 * 32;
+  compute_encoder.dispatch_threads(
+      MTL::Size(tx, M, 1), MTL::Size(std::min(tx, 256), 1, 1));
+  return {x_q, x_s};
+}
+
+// K partitions for qmm_int_nax. Its threadgroups finish faster than the fp
+// ones, so it splits only up to about 4 threadgroups per GPU core.
+int qmm_int_nax_k_partitions(int M, int N, int K, int group_size) {
+  int tiles = (N / 64) * ceildiv(M, 64);
+  int k_align = std::max(64, group_size);
+  int cores = metal::gpu_core_count();
+  int max_tgs = cores > 0 ? 4 * cores : 64;
+  int split_k = 1;
+  while ((split_k < 8) && (tiles * split_k * 2 <= max_tgs) &&
+         (K % (split_k * 2 * k_align) == 0) && (K / (split_k * 2) >= 256)) {
+    split_k *= 2;
+  }
+  return split_k;
+}
+
+// x times transposed affine weights with 8-bit integer MMAs. x is quantized
+// to signed 8 bits first.
+void qmm_int_nax(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    array& out,
+    int group_size,
+    int bits,
+    int M,
+    int N,
+    int K,
+    metal::Device& d,
+    const Stream& s) {
+  constexpr int bm = 64;
+  int split_k = qmm_int_nax_k_partitions(M, N, K, group_size);
+  auto [x_q, x_s] = quantize_rows_int8(x, group_size, bits, M, K, bm, d, s);
+
+  auto& compute_encoder = metal::get_command_encoder(s);
+  std::string type_string = get_type_string(x.dtype());
+  std::string kname;
+  kname.reserve(64);
+  concatenate(
+      kname,
+      split_k > 1 ? "affine_qmm_t_int_nax_splitk_" : "affine_qmm_t_int_nax_",
+      type_string,
+      "_gs_",
+      group_size,
+      "_b_",
+      bits);
+  auto kernel = get_qmm_nax_kernel_wrapped(
+      d,
+      kname,
+      split_k > 1 ? "qmm_t_int_nax_splitk" : "qmm_t_int_nax",
+      "affine",
+      type_string,
+      group_size,
+      bits);
+  compute_encoder.set_compute_pipeline_state(kernel);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
+  compute_encoder.set_input_array(biases, 2);
+  compute_encoder.set_input_array(x_q, 3);
+  compute_encoder.set_input_array(x_s, 4);
+  compute_encoder.set_bytes(K, 6);
+  compute_encoder.set_bytes(N, 7);
+  compute_encoder.set_bytes(M, 8);
+  MTL::Size group_dims(128, 1, 1);
+  if (split_k == 1) {
+    compute_encoder.set_output_array(out, 5);
+    compute_encoder.dispatch_threadgroups(
+        MTL::Size(N / 64, ceildiv(M, bm), 1), group_dims);
+    return;
+  }
+
+  int k_partition_size = K / split_k;
+  int split_k_partition_stride = M * N;
+  array intermediate({split_k, M, N}, float32, nullptr, {});
+  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+  compute_encoder.add_temporary(intermediate);
+  compute_encoder.set_output_array(intermediate, 5);
+  compute_encoder.set_bytes(k_partition_size, 9);
+  compute_encoder.set_bytes(split_k_partition_stride, 10);
+  compute_encoder.dispatch_threadgroups(
+      MTL::Size(N / 64, ceildiv(M, bm), split_k), group_dims);
+
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
+  auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
+      d, accum_kname, intermediate, out, false);
+  compute_encoder.set_compute_pipeline_state(accum_kernel);
+  compute_encoder.set_input_array(intermediate, 0);
+  compute_encoder.set_output_array(out, 1);
+  compute_encoder.set_bytes(split_k, 2);
+  compute_encoder.set_bytes(split_k_partition_stride, 3);
+  compute_encoder.set_bytes(N, 4);
+  compute_encoder.dispatch_threads(MTL::Size(N, M, 1), get_block_dims(N, M, 1));
 }
 
 void gather_qmm_nax(
@@ -1085,7 +1387,7 @@ void gather_qmm_nax(
 
   std::string kname;
   kname.reserve(64);
-  bool aligned = N % 64 == 0;
+  bool aligned_n = transpose && (N % bn == 0);
   std::string type_string = get_type_string(x.dtype());
   concatenate(
       kname,
@@ -1095,50 +1397,33 @@ void gather_qmm_nax(
       group_size,
       "_b_",
       bits,
-      "_bm",
+      global_scale ? "_hgs_1" : "_hgs_0",
+      aligned_n ? "_alN_1" : "_alN_0",
+      "_batch_0",
+      "_bm_",
       bm,
-      "_bn",
+      "_bn_",
       bn,
-      "_bk",
-      bk,
-      "_wm",
+      "_wm_",
       wm,
-      "_wn",
-      wn,
-      transpose ? (aligned ? "_alN_true" : "_alN_false") : "",
-      global_scale ? "_hgs" : "");
-  MTL::ComputePipelineState* kernel;
-  if (transpose) {
-    kernel = get_qmm_nax_kernel_wrapped(
-        d,
-        kname,
-        "gather_qmm_t_nax",
-        mode,
-        type_string,
-        group_size,
-        bits,
-        aligned,
-        bm,
-        bk,
-        bn,
-        wm,
-        wn,
-        global_scale.has_value());
-  } else {
-    kernel = get_qmm_nax_kernel_wrapped(
-        d,
-        kname,
-        "gather_qmm_n_nax",
-        mode,
-        type_string,
-        group_size,
-        bits,
-        bm,
-        bk,
-        bn,
-        wm,
-        wn);
-  }
+      "_wn_",
+      wn);
+  MTL::ComputePipelineState* kernel = get_qmm_nax_kernel_wrapped(
+      d,
+      kname,
+      transpose ? "gather_qmm_t_nax" : "gather_qmm_n_nax",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      aligned_n,
+      false, // batch
+      bm,
+      bk,
+      bn,
+      wm,
+      wn);
 
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
@@ -1165,12 +1450,9 @@ void gather_qmm_nax(
 }
 
 // Must match use_fp4_half_loader in fp_quantized.h.
-inline bool use_fp4_half_loader(
-    const array& x,
-    const std::string& mode,
-    const std::optional<array>& global_scale,
-    int bits) {
-  return (mode != "affine") && !global_scale && (bits == 4) &&
+inline bool
+use_fp4_half_loader(const array& x, const std::string& mode, int bits) {
+  return (mode != "affine") && (bits == 4) &&
       (x.dtype() == float16 || (x.dtype() == bfloat16 && mode == "nvfp4"));
 }
 
@@ -1189,10 +1471,11 @@ void qmm(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    bool allow_ksplit = true) {
   assert(
-      (!global_scale || (transpose && !biases)) &&
-      "qmm global scale requires transposed weights without biases");
+      (!global_scale || !biases) &&
+      "qmm cannot have both biases and global scale");
 
   bool has_nax_kernel =
       metal::is_nax_available() && (transpose || mode == "affine");
@@ -1214,7 +1497,8 @@ void qmm(
         /* int K = */ K,
         /* metal::Device& d = */ d,
         /* const Stream& s = */ s,
-        /* const std::string& mode = */ mode);
+        /* const std::string& mode = */ mode,
+        /* bool allow_ksplit = */ allow_ksplit);
   }
 
   int B = out.size() / M / N;
@@ -1280,7 +1564,7 @@ void qmm(
   int wn = 2;
 
   // Tune for larger tile with Fp4HalfLoader.
-  if (use_fp4_half_loader(x, mode, global_scale, bits) && transpose) {
+  if (use_fp4_half_loader(x, mode, bits) && transpose) {
     bool ultra = d.get_architecture().back() == 'd';
     bool pad_free = (ceildiv(M, 32) % 2) == 0;
     bool pad_ok = M > ((d.get_architecture_gen() < 15 && !ultra) ? 256 : 2048);
@@ -1297,7 +1581,7 @@ void qmm(
 
   std::string kname;
   kname.reserve(64);
-  bool aligned = N % bn == 0;
+  bool aligned_n = transpose && (N % bn == 0);
   bool batched = B > 1;
   std::string type_string = get_type_string(x.dtype());
   concatenate(
@@ -1308,34 +1592,31 @@ void qmm(
       group_size,
       "_b_",
       bits,
-      transpose ? (aligned ? "_alN_true" : "_alN_false") : "",
+      global_scale ? "_hgs_1" : "_hgs_0",
+      aligned_n ? "_alN_1" : "_alN_0",
       batched ? "_batch_1" : "_batch_0",
-      (!wide_tile && bm == 64 && bn == 64) ? "_bm_64_bn_64" : "",
-      global_scale ? "_hgs" : "");
+      "_bm_",
+      bm,
+      "_bn_",
+      bn);
   if (wide_tile) {
-    concatenate(kname, "_bm", bm, "_bk", bk, "_bn", bn);
+    concatenate(kname, "_bk_", bk);
   }
   std::string template_def;
-  MTL::ComputePipelineState* kernel;
-  if (transpose) {
-    kernel = get_quantized_kernel_wrapped(
-        d,
-        kname,
-        "qmm_t",
-        mode,
-        type_string,
-        group_size,
-        bits,
-        aligned,
-        batched,
-        global_scale.has_value(),
-        bm,
-        bk,
-        bn);
-  } else {
-    kernel = get_quantized_kernel_wrapped(
-        d, kname, "qmm_n", mode, type_string, group_size, bits, batched);
-  }
+  MTL::ComputePipelineState* kernel = get_quantized_kernel_wrapped(
+      d,
+      kname,
+      transpose ? "qmm_t" : "qmm_n",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      aligned_n,
+      batched,
+      bm,
+      bk,
+      bn);
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -1344,7 +1625,7 @@ void qmm(
   compute_encoder.set_input_array(scales, c++);
   if (biases) {
     compute_encoder.set_input_array(*biases, c++);
-  } else if (transpose) {
+  } else {
     if (global_scale) {
       compute_encoder.set_input_array(*global_scale, c);
     }
@@ -1360,21 +1641,11 @@ void qmm(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
-bool use_qmm_nax_splitk(
-    const array& x,
-    const std::optional<array>& biases,
-    const std::string& mode,
-    int M,
-    int N,
-    int K,
-    int group_size) {
-  if (!biases) {
-    return false;
-  }
-  // Use split-k for transposed affine weights with aligned N and K.
+bool use_qmm_nax_splitk(const array& x, int M, int N, int K, int group_size) {
+  // Use split-k for transposed weights with aligned N and K.
   if (!metal::is_nax_available() ||
-      (x.dtype() == float32 && !env::enable_tf32() || (mode != "affine") ||
-       (N % 64 != 0) || (K % 64 != 0) || (K % group_size != 0))) {
+      (x.dtype() == float32 && !env::enable_tf32() || (N % 64 != 0) ||
+       (K % 64 != 0) || (K % group_size != 0))) {
     return false;
   }
   // A two-way K split must fit within 256 threadgroups.
@@ -1387,10 +1658,15 @@ bool use_qmm_nax_splitk(
 int qmm_nax_k_partitions(int M, int N, int K, int group_size) {
   int tiles = (N / 64) * ceildiv(M, 64);
   int k_align = std::max(64, group_size);
+  int max_tgs = 256; // fallback
+  if (int cores = metal::gpu_core_count(); cores > 0) {
+    // About 6 threadgroups per GPU core, more for long K, at most 256.
+    max_tgs = std::min(256, 6 * cores * std::max(K, 2048) / 2048);
+  }
   int split_k = 1;
-  // Double up to 4 while the grid stays within 256 threadgroups and every
+  // Double up to 4 while the grid stays within max_tgs threadgroups and every
   // partition keeps at least 256 columns.
-  while ((split_k < 4) && (tiles * split_k * 2 <= 256) &&
+  while ((split_k < 4) && (tiles * split_k * 2 <= max_tgs) &&
          (K % (split_k * 2 * k_align) == 0) && (K / (split_k * 2) >= 256)) {
     split_k *= 2;
   }
@@ -1402,6 +1678,7 @@ void qmm_splitk_nax(
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array& out,
     int group_size,
     int bits,
@@ -1417,7 +1694,20 @@ void qmm_splitk_nax(
     array x_copy = contiguous_copy_gpu(x, s);
     compute_encoder.add_temporary(x_copy);
     return qmm_splitk_nax(
-        x_copy, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+        x_copy,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
   }
 
   int bm = (M <= 32) ? 32 : 64;
@@ -1427,7 +1717,8 @@ void qmm_splitk_nax(
   int wn = 2;
   MTL::Size group_dims(32, wn, wm);
 
-  if (use_qmm_t_nax_staged(x, true, true, mode)) {
+  bool use_staged = use_qmm_t_nax_staged(x, true, true);
+  if (use_staged) {
     bm = 64;
     wm = 4;
     wn = 1;
@@ -1442,7 +1733,7 @@ void qmm_splitk_nax(
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
         true,
         group_size,
@@ -1473,18 +1764,40 @@ void qmm_splitk_nax(
       group_size,
       "_b_",
       bits,
-      "_bm",
+      global_scale ? "_hgs_1" : "_hgs_0",
+      "_alN_1_batch_0",
+      "_bm_",
       bm,
-      "_bn",
+      "_bn_",
       bn,
-      "_bk",
-      bk,
-      "_wm",
+      "_wm_",
       wm,
-      "_wn",
-      wn,
-      "_alN_true");
-  auto kernel = get_qmm_nax_kernel_wrapped(
+      "_wn_",
+      wn);
+  MTL::ComputePipelineState* kernel;
+  if (use_staged && mode == "affine") {
+    bool split = use_qmm_nax_ksplit();
+    metal::MTLFCList constants = {{&split, MTL::DataType::DataTypeBool, 203}};
+    kernel = get_qmm_nax_kernel_wrapped_fc(
+      d,
+      kname,
+      kname + (split ? "_ksplit_1" : "_ksplit_0"),
+      constants,
+      "qmm_t_nax_splitk",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      true, // aligned_n
+      false, // batch
+      bm,
+      bk,
+      bn,
+      wm,
+      wn);
+  } else {
+    kernel = get_qmm_nax_kernel_wrapped(
       d,
       kname,
       "qmm_t_nax_splitk",
@@ -1492,18 +1805,26 @@ void qmm_splitk_nax(
       type_string,
       group_size,
       bits,
-      true,
+      global_scale.has_value(),
+      true, // aligned_n
+      false, // batch
       bm,
       bk,
       bn,
       wm,
       wn);
+  }
   compute_encoder.set_compute_pipeline_state(kernel);
 
   int c = 0;
   compute_encoder.set_input_array(w, c++);
   compute_encoder.set_input_array(scales, c++);
-  compute_encoder.set_input_array(*biases, c++);
+  if (biases) {
+    compute_encoder.set_input_array(*biases, c);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, c);
+  }
+  c++;
   compute_encoder.set_input_array(x, c++);
   compute_encoder.set_output_array(intermediate, c++);
   compute_encoder.set_bytes(K, c++);
@@ -1515,8 +1836,14 @@ void qmm_splitk_nax(
       MTL::Size(N / bn, ceildiv(M, bm), split_k), group_dims);
 
   // Sum the partitions and cast to the output type.
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
@@ -1533,6 +1860,7 @@ void qmm_splitk(
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array& out,
     int group_size,
     int bits,
@@ -1543,9 +1871,22 @@ void qmm_splitk(
     const Stream& s,
     const std::string& mode) {
   // The split-K NAX route.
-  if (use_qmm_nax_splitk(x, biases, mode, M, N, K, group_size)) {
+  if (use_qmm_nax_splitk(x, M, N, K, group_size)) {
     return qmm_splitk_nax(
-        x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+        x,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
   }
 
   // Choose split_k to target ~512 threadgroups
@@ -1572,7 +1913,7 @@ void qmm_splitk(
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
         true,
         group_size,
@@ -1612,18 +1953,34 @@ void qmm_splitk(
       group_size,
       "_b_",
       bits,
-      aligned ? "_alN_true" : "_alN_false");
+      global_scale ? "_hgs_1" : "_hgs_0",
+      aligned ? "_alN_1" : "_alN_0",
+      "_batch_0_bm_32_bn_32");
   auto kernel = get_quantized_kernel_wrapped(
-      d, kname, "qmm_t_splitk", mode, type_string, group_size, bits, aligned);
+      d,
+      kname,
+      "qmm_t_splitk",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      aligned,
+      false, // batched
+      bm,
+      32, // bk
+      bn);
 
   compute_encoder.set_compute_pipeline_state(kernel);
 
-  int c = 0;
-  compute_encoder.set_input_array(w, c++);
-  compute_encoder.set_input_array(scales, c++);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
   if (biases) {
-    compute_encoder.set_input_array(*biases, c++);
+    compute_encoder.set_input_array(*biases, 2);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, 2);
   }
+  int c = 3;
   compute_encoder.set_input_array(x, c++);
   compute_encoder.set_output_array(intermediate, c++);
   compute_encoder.set_bytes(K, c++);
@@ -1635,8 +1992,14 @@ void qmm_splitk(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 
   // Sum the partitions and cast to the output type
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
@@ -1699,7 +2062,7 @@ void gather_qmm(
 
   std::string kname;
   kname.reserve(64);
-  bool aligned = N % 32 == 0;
+  bool aligned_n = transpose && (N % bn == 0);
   std::string type_string = get_type_string(x.dtype());
   concatenate(
       kname,
@@ -1709,31 +2072,27 @@ void gather_qmm(
       group_size,
       "_b_",
       bits,
-      transpose ? (aligned ? "_alN_true" : "_alN_false") : "",
-      global_scale ? "_hgs" : "");
-  MTL::ComputePipelineState* kernel;
-  if (transpose) {
-    kernel = get_quantized_kernel_wrapped(
-        d,
-        kname,
-        "gather_qmm_t",
-        mode,
-        type_string,
-        group_size,
-        bits,
-        aligned,
-        global_scale.has_value());
-  } else {
-    kernel = get_quantized_kernel_wrapped(
-        d,
-        kname,
-        "gather_qmm_n",
-        mode,
-        type_string,
-        group_size,
-        bits,
-        global_scale.has_value());
-  }
+      global_scale ? "_hgs_1" : "_hgs_0",
+      aligned_n ? "_alN_1" : "_alN_0",
+      "_batch_0",
+      "_bm_",
+      bm,
+      "_bn_",
+      bn);
+  MTL::ComputePipelineState* kernel = get_quantized_kernel_wrapped(
+      d,
+      kname,
+      transpose ? "gather_qmm_t" : "gather_qmm_n",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      aligned_n,
+      false, // batched
+      bm,
+      32, // bk
+      bn);
 
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
@@ -1808,7 +2167,7 @@ void gather_qmv(
       group_size,
       "_b_",
       bits,
-      global_scale ? "_hgs" : "");
+      global_scale ? "_hgs_1" : "_hgs_0");
 
   auto kernel = get_quantized_kernel_wrapped(
       d,
@@ -1880,7 +2239,7 @@ void gather_qvm(
       group_size,
       "_b_",
       bits,
-      global_scale ? "_hgs" : "");
+      global_scale ? "_hgs_1" : "_hgs_0");
   auto kernel = get_quantized_kernel_wrapped(
       d,
       kname,
@@ -1978,24 +2337,18 @@ void gather_qmm_rhs_nax(
   std::string type_string = get_type_string(x.dtype());
   concatenate(
       kname,
-      mode +
-          (transpose ? "_gather_qmm_rhs_nax_nt_" : "_gather_qmm_rhs_nax_nn_"),
+      mode + "_gather_qmm_rhs_nax_",
       type_string,
       "_gs_",
       group_size,
       "_b_",
       bits,
+      global_scale ? "_hgs_1" : "_hgs_0",
+      transpose ? "_t_1" : "_t_0",
       "_bm_",
       bm,
       "_bn_",
-      bn,
-      "_bk_",
-      bk,
-      "_wm_",
-      wm,
-      "_wn_",
-      wn,
-      global_scale ? "_hgs" : "");
+      bn);
 
   metal::MTLFCList func_consts = {
       {&align_N, MTL::DataType::DataTypeBool, 201},
@@ -2023,16 +2376,16 @@ void gather_qmm_rhs_nax(
       hash_name,
       func_consts,
       x,
+      mode,
       group_size,
       bits,
-      mode,
+      global_scale.has_value(),
+      transpose,
       bm,
       bn,
       bk,
       wm,
-      wn,
-      transpose,
-      global_scale.has_value());
+      wn);
   compute_encoder.set_compute_pipeline_state(kernel);
 
   MTL::Size group_dims(32, wn, wm);
@@ -2355,23 +2708,18 @@ bool gather_qmm_rhs(
   std::string type_string = get_type_string(x.dtype());
   concatenate(
       kname,
-      mode + (transpose ? "_gather_qmm_rhs_nt_" : "_gather_qmm_rhs_nn_"),
+      mode + "_gather_qmm_rhs_",
       type_string,
       "_gs_",
       group_size,
       "_b_",
       bits,
-      "_bm_",
-      bm,
-      "_bn_",
-      bn,
-      "_bk_",
-      bk,
-      "_wm_",
-      wm,
-      "_wn_",
-      wn,
-      global_scale ? "_hgs" : "");
+      global_scale ? "_hgs_1" : "_hgs_0",
+      transpose ? "_t_1" : "_t_0");
+
+  if (bm != 16 || bn != 32 || bk != 32 || wm != 1 || wn != 2) {
+    concatenate(kname, "_bm_", bm, "_bn_", bn, "_bk_", bk, "_wm_", wm, "_wn_", wn);
+  }
 
   metal::MTLFCList func_consts = {
       {&align_N, MTL::DataType::DataTypeBool, 201},
@@ -2399,16 +2747,16 @@ bool gather_qmm_rhs(
       hash_name,
       func_consts,
       x,
+      mode,
       group_size,
       bits,
-      mode,
+      global_scale.has_value(),
+      transpose,
       bm,
       bn,
       bk,
       wm,
-      wn,
-      transpose,
-      global_scale.has_value());
+      wn);
   compute_encoder.set_compute_pipeline_state(kernel);
 
   MTL::Size group_dims(32, wn, wm);
@@ -2459,11 +2807,153 @@ void dispatch_qmv(
 
   // Small batch so route to qmv_wide, which reuses each weight group across the
   // M vectors.
-  if (M >= 2 && use_qmv_wide(mode, d) && !global_scale) {
-    qmv_wide(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+  if (M >= 2 && use_qmv_wide(mode, d)) {
+    qmv_wide(
+        x,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
     return;
   }
   qmv(x,
+      w,
+      scales,
+      biases,
+      global_scale,
+      out,
+      group_size,
+      bits,
+      M,
+      N,
+      K,
+      d,
+      s,
+      mode);
+}
+
+// Routes a product with transposed quantized weights by its number of rows.
+void dispatch_qmm_t(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
+    array& out,
+    int group_size,
+    int bits,
+    bool non_batched,
+    int M,
+    int N,
+    int K,
+    metal::Device& d,
+    const Stream& s,
+    QuantizationMode qmode) {
+  int vector_limit = get_qmv_batch_limit(K, N, d);
+  auto mode = quantization_mode_to_string(qmode);
+
+  const bool vector_rows = env::qmv_batch_invariant() && M < vector_limit;
+  // Keep the affine reduction order used before 0.33 for speculative decoding.
+  if (qmode != QuantizationMode::Affine && !vector_rows && non_batched &&
+      (M <= 16) &&
+      use_qmv_mma(x, w, scales, qmode, group_size, bits, M, N, K, d)) {
+    qmv_mma(
+        x,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
+    return;
+  }
+
+  // For affine weights use int8 MMAs when output is large enough.
+  if (!vector_rows && non_batched && (qmode == QuantizationMode::Affine) &&
+      use_qmm_int_nax(x, M, N, K, group_size, bits)) {
+    qmm_int_nax(x, w, scales, *biases, out, group_size, bits, M, N, K, d, s);
+    return;
+  }
+
+  // For mid rows use NAX qmm when output is large enough.
+  if (!vector_rows && non_batched && (M >= 8) && (M < vector_limit) && (M * N >= 16384) &&
+      use_qmm_nax_splitk(x, M, N, K, group_size)) {
+    qmm_splitk_nax(
+        x,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
+    return;
+  }
+
+  // It is a matrix matrix product.
+  if (M >= vector_limit) {
+    // Use split-K qmm for small M (non-batched only)
+    if (out.size() / M / N == 1) {
+      qmm_splitk(
+          x,
+          w,
+          scales,
+          biases,
+          global_scale,
+          out,
+          group_size,
+          bits,
+          M,
+          N,
+          K,
+          d,
+          s,
+          mode);
+      return;
+    }
+    qmm(x,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        true,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
+    return;
+  }
+
+  // Run of the mill qmv
+  dispatch_qmv(
+      x,
       w,
       scales,
       biases,
@@ -2483,7 +2973,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   auto& d = metal::device(s.device);
 
+  // Return 0s if x is empty
+  if (inputs[0].size() == 0) {
+    array zero = array(0, out.dtype());
+    fill_gpu(zero, out, s);
+    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    return;
+  }
+
   out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
 
   // Make sure the last two dims of x and w, s, b are contiguous. This should
   // be relaxed for x.
@@ -2491,77 +2992,50 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   array w = ensure_row_contiguous_matrix(inputs[1], d, s);
   array scales = ensure_row_contiguous_matrix(inputs[2], d, s);
   std::optional<array> biases = std::nullopt;
-  if (inputs.size() == 4) {
+  std::optional<array> global_scale = std::nullopt;
+  if (mode_ == QuantizationMode::Affine) {
     biases = ensure_row_contiguous_matrix(inputs[3], d, s);
+  } else if (inputs.size() == 4) {
+    global_scale = ensure_row_contiguous(inputs[3], d, s);
   }
 
   // Extract the matmul shapes
-  bool non_batched = w.ndim() == 2 && x.flags().row_contiguous;
+  bool non_batched = (w.ndim() == 2) && x.flags().row_contiguous;
   int K = x.shape(-1);
   int M = non_batched ? x.size() / K : x.shape(-2);
   int N = out.shape(-1);
 
-  int vector_limit = transpose_ ? get_qmv_batch_limit(K, N, d) : 4;
-  auto mode = quantization_mode_to_string(mode_);
-
-  // With MLX_QMV_BATCH_INVARIANT=1, rows below the vector limit use only the
-  // vector kernels (dispatch_qmv), as before the qmv_mma and the mid-row NAX
-  // split-K routes. Then each row has the same bits at each row count from 2
-  // to the limit - 1.
-  bool vector_rows = env::qmv_batch_invariant() && M < vector_limit;
-
-  // For few rows use qmv_mma when N/K is large enough.
-  if (!vector_rows && transpose_ && non_batched && (M >= 6) && (M <= 16) &&
-      use_qmv_mma(x, w, scales, mode_, M, N, K, d)) {
-    qmv_mma(x, w, scales, out, group_size_, bits_, M, N, K, d, s, mode);
-    return;
-  }
-
-  // For mid rows use NAX qmm when output is large enough.
-  if (!vector_rows && transpose_ && non_batched && (M >= 8) &&
-      (M < vector_limit) && (M * N >= 16384) &&
-      use_qmm_nax_splitk(x, biases, mode, M, N, K, group_size_)) {
-    qmm_splitk_nax(
-        x, w, scales, biases, out, group_size_, bits_, M, N, K, d, s, mode);
-    return;
-  }
-
-  // It is a matrix matrix product.
-  if (M >= vector_limit) {
-    // Use split-K qmm for small M with transposed weights (non-batched only)
-    int B = out.size() / M / N;
-    if (transpose_ && B == 1) {
-      qmm_splitk(
-          x, w, scales, biases, out, group_size_, bits_, M, N, K, d, s, mode);
-      return;
-    }
-    qmm(x,
+  if (transpose_) {
+    dispatch_qmm_t(
+        x,
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
-        transpose_,
         group_size_,
         bits_,
+        non_batched,
         M,
         N,
         K,
         d,
         s,
-        mode);
+        mode_);
     return;
   }
 
-  // Run of the mill qmv
-  if (transpose_) {
-    dispatch_qmv(
-        x,
+  auto mode = quantization_mode_to_string(mode_);
+
+  // It is a matrix matrix product.
+  if (M >= 4) {
+    qmm(x,
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
+        transpose_,
         group_size_,
         bits_,
         M,
@@ -2579,7 +3053,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
         group_size_,
         bits_,
@@ -2593,8 +3067,21 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   // Qvm with large dimension so route to a split K kernel for more parallelism
-  qvm_split_k(
-      x, w, scales, biases, out, group_size_, bits_, M, N, K, d, s, mode);
+  qvm_splitk(
+      x,
+      w,
+      scales,
+      biases,
+      global_scale,
+      out,
+      group_size_,
+      bits_,
+      M,
+      N,
+      K,
+      d,
+      s,
+      mode);
   return;
 }
 
@@ -2611,7 +3098,18 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   auto& d = metal::device(s.device);
 
+  // Return 0s if x is empty
+  if (inputs[0].size() == 0) {
+    array zero = array(0, out.dtype());
+    fill_gpu(zero, out, s);
+    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    return;
+  }
+
   out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
 
   array x = ensure_row_contiguous_matrix(inputs[0], d, s);
   array w = ensure_row_contiguous_matrix(inputs[1], d, s);
@@ -2740,6 +3238,9 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto mode = quantization_mode_to_string(mode_);
 
   out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
 
   // - 2 inputs: x, w (non-quantized w)
   // - 3 inputs: x, w, scales_w (quantized w)
@@ -2769,13 +3270,33 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   array x = quantize_dequantize_input(
       x_pre, global_scale_x, mode, group_size_, bits_, d, s);
 
-  bool non_batched = w_q.ndim() == 2;
+  bool non_batched = (w_q.ndim() == 2);
   int K = x.shape(-1);
   int M = non_batched ? x.size() / K : x.shape(-2);
   int N = out.shape(-1);
-  if (has_global_scales && w_quantized && non_batched &&
-      x.dtype() == bfloat16 && K % 32 == 0 &&
-      M >= get_qmv_batch_limit(K, N, d)) {
+
+  // Use the quantized_matmul routes, which do not take a global scale.
+  if (!has_global_scales) {
+    dispatch_qmm_t(
+        x,
+        w_q,
+        scales_w,
+        std::nullopt,
+        std::nullopt,
+        out,
+        group_size_,
+        bits_,
+        non_batched,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode_);
+    return;
+  }
+  if (w_quantized && non_batched && (x.dtype() == bfloat16) && (K % 32 == 0) &&
+      (M >= get_qmv_batch_limit(K, N, d))) {
     qmm(x,
         w_q,
         scales_w,
@@ -2821,6 +3342,9 @@ void GatherQQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto mode = quantization_mode_to_string(mode_);
 
   out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
 
   // - 4 inputs: x, w (non-quantized w)
   // - 5 inputs: x, w, scales_w (quantized w)
@@ -2936,6 +3460,9 @@ void GatherQQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
 void fast::Quantize::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
+  for (auto& out : outputs) {
+    out.set_data(allocator::malloc(out.nbytes()));
+  }
   quantize_impl(
       inputs, outputs, mode_, group_size_, bits_, dequantize_, stream());
 }

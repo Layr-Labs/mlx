@@ -149,7 +149,7 @@ def average_gradients(
 
         # We can't group them if they have mixed types
         if not all(dt == dtypes[0] for dt in dtypes):
-            return average_gradients(gradients, group, 0)
+            return average_gradients(gradients, group, 0, communication_stream)
         # Gather the gradients in groups that are just above or equal to all_reduce_size
         grad_groups = _group_by_size(keys, sizes, dtypes[0].size, all_reduce_size)
 
@@ -186,7 +186,8 @@ def clip_grad_norm_sharded(
     :func:`mlx.optimizers.clip_grad_norm`. Each member of the group holds only
     a shard of the gradients, so the global norm is computed by summing the
     local squared norms across the group before rescaling. It is useful for
-    clipping the gradients of a module wrapped with :func:`mlx.nn.fully_shard`.
+    clipping the gradients of a module wrapped with
+    :func:`mlx.nn.layers.distributed.fully_shard`.
 
     Args:
         gradients (Any): A Python tree containing the local shard of the
@@ -200,11 +201,14 @@ def clip_grad_norm_sharded(
         (Any, mlx.core.array): The possibly rescaled local shard of the
         gradients and the global gradient norm.
     """
+
     local_norm_squared = tree_reduce(
-        lambda acc, g: acc + g.square().sum(), gradients, 0.0
+        lambda acc, g: acc + g.astype(mx.float32).square().sum(), gradients, 0.0
     )
     global_norm_squared = mx.distributed.all_sum(local_norm_squared, group=group)
     grad_norm = mx.sqrt(global_norm_squared)
     normalizer = mx.minimum(max_norm / (grad_norm + 1e-6), 1.0)
-    clipped_gradients = tree_map(lambda g: g * normalizer, gradients)
+    clipped_gradients = tree_map(
+        lambda g: (g.astype(mx.float32) * normalizer).astype(g.dtype), gradients
+    )
     return clipped_gradients, grad_norm

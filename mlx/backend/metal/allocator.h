@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -28,9 +29,11 @@ class MetalAllocator : public allocator::Allocator {
   ProcessAllocationCapSnapshot get_process_allocation_cap_snapshot();
   MemorySnapshot get_memory_snapshot();
   size_t get_active_memory() {
+    std::unique_lock lk(mutex_);
     return active_memory_;
   };
   size_t get_peak_memory() {
+    std::unique_lock lk(mutex_);
     return peak_memory_;
   };
   void reset_peak_memory() {
@@ -38,6 +41,7 @@ class MetalAllocator : public allocator::Allocator {
     peak_memory_ = 0;
   };
   size_t get_cache_memory() {
+    std::unique_lock lk(mutex_);
     return buffer_cache_.cache_size();
   };
   // Live Metal resource (buffer) COUNT and its hard ceiling. The count limit
@@ -51,6 +55,9 @@ class MetalAllocator : public allocator::Allocator {
   size_t get_resource_limit() {
     return resource_limit_;
   };
+  bool over_memory_limit() {
+    return over_memory_limit_.load(std::memory_order_relaxed);
+  }
   size_t set_cache_limit(size_t limit);
   size_t set_memory_limit(size_t limit);
   size_t get_memory_limit();
@@ -58,8 +65,6 @@ class MetalAllocator : public allocator::Allocator {
   void clear_cache();
 
  private:
-  MTL::Device* device_;
-
   // The size of allocations which go on the heap until it is full. This size
   // is chosen because it is the actual minimum size of a buffer allocated from
   // the heap, a heap can have at most heap.size() / 256 buffers.
@@ -69,7 +74,14 @@ class MetalAllocator : public allocator::Allocator {
   MetalAllocator(Device& d);
   ~MetalAllocator();
 
+  void update_over_memory_limit() {
+    over_memory_limit_.store(
+        active_memory_ > block_limit_, std::memory_order_relaxed);
+  }
+
   friend MetalAllocator& allocator();
+
+  MTL::Device* device_;
 
   NS::SharedPtr<MTL::Heap> heap_;
   ResidencySets& residency_sets_;
@@ -86,6 +98,7 @@ class MetalAllocator : public allocator::Allocator {
   size_t wired_limit_{0};
   size_t num_resources_{0};
   size_t resource_limit_{0};
+  std::atomic<bool> over_memory_limit_{false};
 
   // Count-aware cache-reclaim high-water mark (Darkbloom): when num_resources_
   // reaches resource_high_water_num_/den_ of resource_limit_ (90%), malloc()

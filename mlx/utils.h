@@ -12,18 +12,13 @@
 
 #include "mlx/api.h"
 #include "mlx/array.h"
+#include "mlx/config.h"
 #include "mlx/device.h"
 #include "mlx/dtype.h"
 #include "mlx/stream.h"
 
 namespace mlx::core {
 
-using StreamOrDevice = std::variant<
-    std::monostate,
-    Stream,
-    ThreadLocalStream,
-    Device,
-    Device::DeviceType>;
 MLX_API Stream to_stream(StreamOrDevice s);
 MLX_API Stream to_stream(StreamOrDevice s, Device default_);
 
@@ -84,7 +79,8 @@ MLX_API void set_printoptions(PrintOptions options);
 
 MLX_API PrintFormatter& get_global_formatter();
 
-/** Return whether current thread is the first one that called this function. */
+/** Check for the process main thread on Apple platforms and Linux.
+ * Elsewhere, compare with the thread ID from the first call. */
 bool is_main_thread();
 
 /** Holds information about floating-point types. */
@@ -102,6 +98,7 @@ struct MLX_API finfo {
 struct MLX_API iinfo {
   explicit iinfo(Dtype dtype);
   Dtype dtype;
+  int bits;
   int64_t min;
   uint64_t max;
 };
@@ -182,39 +179,14 @@ inline int next_power_of_2(int n) {
 
 namespace env {
 
-int get_var(const char* name, int default_value);
-std::string get_var(const char* name, const char* default_value);
-
-inline int bfs_max_width() {
-  static int bfs_max_width_ = get_var("MLX_BFS_MAX_WIDTH", 20);
-  return bfs_max_width_;
-}
-
 inline int max_ops_per_buffer(int default_value) {
-  static int max_ops_per_buffer_ =
-      get_var("MLX_MAX_OPS_PER_BUFFER", default_value);
-  return max_ops_per_buffer_;
+  return config::get_cached(
+      config::MLX_MAX_OPS_PER_BUFFER, "MLX_MAX_OPS_PER_BUFFER", default_value);
 }
 
 inline int max_mb_per_buffer(int default_value) {
-  static int max_mb_per_buffer_ =
-      get_var("MLX_MAX_MB_PER_BUFFER", default_value);
-  return max_mb_per_buffer_;
-}
-
-// Per-set residency-set size, as a percentage of the device's recommended
-// max working-set size. Controls only how wired memory is distributed across
-// residency sets, never how much is wired; see metal::ResidencySets. A value
-// <= 0 or >= 100 puts everything in a single set.
-inline int residency_set_max_pct() {
-  static int residency_set_max_pct_ = get_var("MLX_RESIDENCY_SET_MAX_PCT", 5);
-  return residency_set_max_pct_;
-}
-
-// Log each residency set as it is created.
-inline bool residency_debug() {
-  static bool residency_debug_ = get_var("MLX_RESIDENCY_DEBUG", 0);
-  return residency_debug_;
+  return config::get_cached(
+      config::MLX_MAX_MB_PER_BUFFER, "MLX_MAX_MB_PER_BUFFER", default_value);
 }
 
 // Output tile of the steel affine quantized matmul on GPUs without neural
@@ -222,14 +194,14 @@ inline bool residency_debug() {
 // 3264 or 6464, or 0 (default) for the input width's own tile. Builds whose
 // kernels come only from the precompiled library keep 32 x 32.
 inline int qmm_steel_tile() {
-  static int tile_ = get_var("MLX_QMM_STEEL_TILE", 0);
+  static int tile_ = config::get("MLX_QMM_STEEL_TILE", 0);
   return tile_;
 }
 
 // Fewest 64 x 64 threadgroups a product must fill to take a tile other than
 // 32 x 32 (fewer keep 32 x 32 and their GPU occupancy).
 inline int qmm_steel_tile_min_groups() {
-  static int groups_ = get_var("MLX_QMM_STEEL_TILE_MIN_GROUPS", 0);
+  static int groups_ = config::get("MLX_QMM_STEEL_TILE_MIN_GROUPS", 0);
   return groups_;
 }
 
@@ -238,40 +210,38 @@ inline int qmm_steel_tile_min_groups() {
 // backend/metal/quantized.cpp). Then a row has the same bits at each row count
 // from 2 to the limit - 1.
 inline bool qmv_batch_invariant() {
-  static bool invariant_ = get_var("MLX_QMV_BATCH_INVARIANT", 0);
+  static bool invariant_ = config::get("MLX_QMV_BATCH_INVARIANT", 0);
   return invariant_;
 }
 
+// Enable K-split across simdgroups in staged NAX affine qmm when M <= 16.
+// Opt-in (default 0) because 4-way K-split changes FP32 K-reduction summation
+// order at 8 <= M <= 16; disabled automatically when MLX_QMV_BATCH_INVARIANT=1
+// is set.
+inline bool nax_ksplit() {
+  static bool enabled_ = config::get("MLX_NAX_KSPLIT", 0) != 0;
+  return enabled_;
+}
+
 inline bool metal_fast_synch() {
-  static bool metal_fast_synch = get_var("MLX_METAL_FAST_SYNCH", 0);
+  static bool metal_fast_synch = config::get("MLX_METAL_FAST_SYNCH", 0);
   return metal_fast_synch;
 }
 
 // A cross-device fast fence update in one dispatch (fence_update_coherent).
 inline bool metal_fused_fence_update() {
-  static bool fused = get_var("MLX_METAL_FUSED_FENCE_UPDATE", 0);
+  static bool fused = config::get("MLX_METAL_FUSED_FENCE_UPDATE", 0);
   return fused;
 }
 
 // Custom kernels wait for their fenced inputs from a CPU stream themselves.
 inline bool metal_fenced_inputs() {
-  static bool fenced = get_var("MLX_METAL_FENCED_INPUTS", 0);
+  static bool fenced = config::get("MLX_METAL_FENCED_INPUTS", 0);
   return fenced;
 }
 
 inline bool enable_tf32() {
-  static bool enable_tf32_ = get_var("MLX_ENABLE_TF32", 1);
-  return enable_tf32_;
-}
-
-inline int nccl_timeout(int default_value) {
-  static int nccl_timeout = get_var("MLX_NCCL_TIMEOUT", default_value);
-  return nccl_timeout;
-}
-
-inline const std::string& metal_gpu_arch() {
-  static std::string gpu_arch_ = get_var("MLX_METAL_GPU_ARCH", "");
-  return gpu_arch_;
+  return config::get_cached(config::MLX_ENABLE_TF32, "MLX_ENABLE_TF32", 1);
 }
 
 } // namespace env

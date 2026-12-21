@@ -236,9 +236,10 @@ struct GEMVKernel {
       MLX_MTL_PRAGMA_UNROLL
       for (int tm = 0; tm < TM; tm++) {
         if (kDoAxpby) {
-          out_vec[out_row + tm] =
-              static_cast<T>(alpha) * static_cast<T>(result[tm]) +
-              static_cast<T>(beta) * bias[(out_row + tm) * bias_stride];
+          out_vec[out_row + tm] = static_cast<T>(
+              static_cast<AccT>(alpha) * result[tm] +
+              static_cast<AccT>(beta) *
+                  static_cast<AccT>(bias[(out_row + tm) * bias_stride]));
         } else {
           out_vec[out_row + tm] = static_cast<T>(result[tm]);
         }
@@ -429,9 +430,10 @@ struct GEMVTKernel {
       MLX_MTL_PRAGMA_UNROLL
       for (int j = 0; j < TN; j++) {
         if (kDoAxpby) {
-          out_vec[out_col + j] =
-              static_cast<T>(alpha) * static_cast<T>(result[j]) +
-              static_cast<T>(beta) * bias[(out_col + j) * bias_stride];
+          out_vec[out_col + j] = static_cast<T>(
+              static_cast<AccT>(alpha) * result[j] +
+              static_cast<AccT>(beta) *
+                  static_cast<AccT>(bias[(out_col + j) * bias_stride]));
         } else {
           out_vec[out_col + j] = static_cast<T>(result[j]);
         }
@@ -482,11 +484,14 @@ template <
 
   // Update batch offsets
   if (kDoNCBatch) {
-    in_vec += elem_to_loc(tid.z, batch_shape, vector_batch_stride, batch_ndim);
-    mat += elem_to_loc(tid.z, batch_shape, matrix_batch_stride, batch_ndim);
+    in_vec += elem_to_loc<int64_t>(
+        tid.z, batch_shape, vector_batch_stride, batch_ndim);
+    mat += elem_to_loc<int64_t>(
+        tid.z, batch_shape, matrix_batch_stride, batch_ndim);
 
     if (kDoAxpby) {
-      bias += elem_to_loc(tid.z, batch_shape, bias_batch_stride, batch_ndim);
+      bias += elem_to_loc<int64_t>(
+          tid.z, batch_shape, bias_batch_stride, batch_ndim);
     }
 
   } else {
@@ -580,14 +585,14 @@ template <
   }
 
   if (vector_batch_ndim > 1) {
-    in_vec += elem_to_loc(
+    in_vec += elem_to_loc<int64_t>(
         indx_vec, vector_batch_shape, vector_batch_stride, vector_batch_ndim);
   } else {
     in_vec += indx_vec * vector_batch_stride[0];
   }
 
   if (matrix_batch_ndim > 1) {
-    mat += elem_to_loc(
+    mat += elem_to_loc<int64_t>(
         indx_mat, matrix_batch_shape, matrix_batch_stride, matrix_batch_ndim);
   } else {
     mat += indx_mat * matrix_batch_stride[0];
@@ -658,11 +663,14 @@ template <
 
   // Update batch offsets
   if (kDoNCBatch) {
-    in_vec += elem_to_loc(tid.z, batch_shape, vector_batch_stride, batch_ndim);
-    mat += elem_to_loc(tid.z, batch_shape, matrix_batch_stride, batch_ndim);
+    in_vec += elem_to_loc<int64_t>(
+        tid.z, batch_shape, vector_batch_stride, batch_ndim);
+    mat += elem_to_loc<int64_t>(
+        tid.z, batch_shape, matrix_batch_stride, batch_ndim);
 
     if (kDoAxpby) {
-      bias += elem_to_loc(tid.z, batch_shape, bias_batch_stride, batch_ndim);
+      bias += elem_to_loc<int64_t>(
+          tid.z, batch_shape, bias_batch_stride, batch_ndim);
     }
 
   } else {
@@ -756,14 +764,14 @@ template <
   }
 
   if (vector_batch_ndim > 1) {
-    in_vec += elem_to_loc(
+    in_vec += elem_to_loc<int64_t>(
         indx_vec, vector_batch_shape, vector_batch_stride, vector_batch_ndim);
   } else {
     in_vec += indx_vec * vector_batch_stride[0];
   }
 
   if (matrix_batch_ndim > 1) {
-    mat += elem_to_loc(
+    mat += elem_to_loc<int64_t>(
         indx_mat, matrix_batch_shape, matrix_batch_stride, matrix_batch_ndim);
   } else {
     mat += indx_mat * matrix_batch_stride[0];
@@ -953,11 +961,14 @@ template <typename T, const int vecs_per_tg, const int k_lanes>
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   if (gemv_wide_has_batch) {
-    in_vec += elem_to_loc(tid.z, batch_shape, vector_batch_stride, batch_ndim);
-    mat += elem_to_loc(tid.z, batch_shape, matrix_batch_stride, batch_ndim);
+    in_vec += elem_to_loc<int64_t>(
+        tid.z, batch_shape, vector_batch_stride, batch_ndim);
+    mat += elem_to_loc<int64_t>(
+        tid.z, batch_shape, matrix_batch_stride, batch_ndim);
 
     if (gemv_wide_do_axpby) {
-      bias += elem_to_loc(tid.z, batch_shape, bias_batch_stride, batch_ndim);
+      bias += elem_to_loc<int64_t>(
+          tid.z, batch_shape, bias_batch_stride, batch_ndim);
     }
   } else {
     in_vec += tid.z * vector_batch_stride[0];
@@ -1035,14 +1046,14 @@ template <typename T, const int vecs_per_tg, const int k_lanes>
   }
 
   if (vector_batch_ndim > 1) {
-    in_vec += elem_to_loc(
+    in_vec += elem_to_loc<int64_t>(
         indx_vec, vector_batch_shape, vector_batch_stride, vector_batch_ndim);
   } else {
     in_vec += indx_vec * vector_batch_stride[0];
   }
 
   if (matrix_batch_ndim > 1) {
-    mat += elem_to_loc(
+    mat += elem_to_loc<int64_t>(
         indx_mat, matrix_batch_shape, matrix_batch_stride, matrix_batch_ndim);
   } else {
     mat += indx_mat * matrix_batch_stride[0];

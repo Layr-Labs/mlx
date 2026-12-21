@@ -4,9 +4,11 @@ Environment Variables
 =====================
 
 MLX uses environment variables to configure compilation, numerical precision,
-backend behavior, and distributed execution. Set them before starting the
-process. Many variables are read when the corresponding subsystem is first
-initialized and changing them later may have no effect.
+backend behavior, and distributed execution. They must be set before invoking
+any MLX API, and can not be changed later.
+
+For dynamically changing the configurations in the middle of program, use the
+:func:`mlx.core.config.update` API.
 
 Boolean variables use ``0`` to disable and a nonzero integer to enable unless
 otherwise noted.
@@ -25,6 +27,12 @@ General
    Allow reduced-precision ``float32`` matrix-multiplication family operations
    on supported hardware. The default is ``1``. Set it to ``0`` to keep these
    operations in full ``float32`` precision. See :doc:`precision`.
+
+.. envvar:: MLX_ENABLE_INT8_QMM
+
+   Allow :func:`mlx.core.quantized_matmul` to quantize the input to 8-bit
+   integers on supported hardware. The default is ``0``. Set it to ``1`` to
+   use that lower precision path. See :doc:`precision`.
 
 Distributed
 -----------
@@ -47,6 +55,16 @@ sets them.
 
    Enable verbose logging for the Ring backend. This variable is enabled by
    its presence.
+
+.. envvar:: MLX_RING_SOURCE_IPS
+
+   A comma-separated list of local IP addresses, without spaces, that the Ring
+   backend binds its outgoing connections to. The ``i``-th address is used for
+   the connection to the ``i``-th address of the next rank in the host file, so
+   the list must have one entry per address of the next rank. The operating
+   system still selects the port. When unset, the operating system also selects
+   the source address. Each process usually needs its own value because the
+   addresses belong to the local host.
 
 .. envvar:: MLX_IBV_DEVICES
 
@@ -137,6 +155,13 @@ Metal
    CPU stream makes in the same evaluation, and MLX does not encode a separate
    fence wait for that input. The default is ``0``.
 
+.. envvar:: MLX_METAL_RUNTIME_COMPILE
+
+   Allow building Metal libraries from source at runtime. The default is
+   ``1``. Set it to ``0`` to throw instead when a kernel needs a library that
+   has not been loaded yet. Libraries loaded earlier, including ones loaded by
+   name from a ``.metallib``, are still used.
+
 .. envvar:: MLX_CONV_WINOGRAD
 
    Allow the Winograd algorithm for 3x3 ``conv2d``. The default is ``1``. Set
@@ -153,9 +178,20 @@ Metal
    give a row different bits at some row counts: ``qmv_mma`` for 6 to 16 rows
    of the floating-point modes, and the affine split-K kernel from 8 rows on
    GPUs with neural accelerators. The vector limit is 6 to 33 rows; it
-   depends on the GPU and on the shape. A row alone (``qmv``) can get bits
+   depends on the GPU and on the shape.    A row alone (``qmv``) can get bits
    that are different from the bits of the same row among two or more rows.
    MLX reads this variable once in each process.
+
+.. envvar:: MLX_NAX_KSPLIT
+
+   Enable K-split across all four simdgroups in the staged NAX affine
+   quantized matmul kernel (``qmm_t_nax_staged_ksplit_impl``) when
+   ``M <= 16`` (reachable at ``8 <= M <= 16`` on M5+ GPUs with neural
+   accelerators). The default is ``0`` (opt-in), because 4-way K-split
+   changes the FP32 K-reduction summation order relative to the unsplit
+   staged loop and to ``M > 16`` rows. Set it to ``1`` to opt in. Setting
+   ``MLX_QMV_BATCH_INVARIANT=1`` disables K-split even when ``MLX_NAX_KSPLIT=1``
+   is set. MLX reads this variable once in each process.
 
 Advanced tuning
 ---------------
@@ -238,6 +274,11 @@ The MLX-prefixed variables in this section are advanced CUDA backend controls.
    Allow the CUDA backend to use cuDNN scaled dot-product attention when the
    inputs and device are supported. The default is ``1``.
 
+.. envvar:: MLX_CUDA_CACHE_CUSTOM_KERNELS
+
+   Cache custom CUDA kernels on disk (default ``0``). Clear the cache when an
+   external header changes.
+
 .. envvar:: MLX_CUDA_CONV_CACHE_SIZE
 
    Set the CUDA convolution cache capacity. The default is ``128``.
@@ -275,5 +316,5 @@ CPU
 .. envvar:: MLX_CPU_CACHE_DIR
 
    Override the directory used to cache runtime-compiled CPU kernels. An unset
-   or empty value uses ``mlx/<version>/cpu`` under the system temporary
+   or empty value uses ``mlx/<version>/cpu/<arch>`` under the system temporary
    directory, which is the default.

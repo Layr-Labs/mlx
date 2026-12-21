@@ -94,6 +94,28 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
                 z = x.min(0)
                 self.assertTrue(mx.all(y == z))
 
+    def test_all_reduce_nan(self):
+        # all_max / all_min must propagate NaN to match mx.max / mx.min.
+        # float32 is omitted: the MPI backend reduces it with the built-in
+        # MPI_MAX/MPI_MIN, which do not propagate NaN. float16 and bfloat16 go
+        # through the MLX reduction ops in every backend and cover the fix.
+        g = mx.distributed.init()
+        dtypes = [mx.float16, mx.bfloat16]
+        for dt in dtypes:
+            # Every rank builds the same full input so the reference reduction
+            # is identical everywhere. Rank 0's row holds a NaN in one slot.
+            x = mx.ones((g.size(), 4))
+            x[0, 1] = mx.array(float("nan"))
+            x = x.astype(dt)
+
+            y = mx.distributed.all_max(x[g.rank()], group=g)
+            z = x.max(0)
+            self.assertTrue(mx.array_equal(y, z, equal_nan=True))
+
+            y = mx.distributed.all_min(x[g.rank()], group=g)
+            z = x.min(0)
+            self.assertTrue(mx.array_equal(y, z, equal_nan=True))
+
     def test_donation(self):
         x = mx.random.normal((1024,))
         mx.eval(x)
@@ -147,6 +169,45 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
             y2 = slin2(x[part])
             self.assertTrue(mx.allclose(y, y2, atol=self.atol, rtol=self.rtol))
             self.assertTrue(mx.allclose(y[part], y1))
+
+            # Integer segments count inputs, not packed words. Power-of-two
+            # scales, offsets in eighths and integer inputs keep every sum
+            # exact, so the sharded layer must match bit for bit whatever the
+            # summation order.
+            def exact(layer):
+                shape = layer.scales.shape
+                layer.scales = mx.power(2.0, mx.random.randint(-5, -2, shape))
+                layer.biases = mx.random.randint(-8, 8, shape) / 8
+                layer.bias = mx.random.randint(-8, 8, layer.bias.shape) / 8
+                return layer
+
+            qlin3 = exact(lin.to_quantized())
+            slin3 = shard_linear(qlin3, "sharded-to-all", segments=[512])
+            x3 = mx.random.randint(-4, 5, x.shape).astype(mx.float32)
+            step = 512 // world.size()
+            lo = world.rank() * step
+            x3_part = mx.concatenate(
+                [x3[:, lo : lo + step], x3[:, 512 + lo : 512 + lo + step]], axis=1
+            )
+            self.assertTrue(mx.array_equal(qlin3(x3), slin3(x3_part)))
+
+            # A segment must split into whole quantization groups
+            with self.assertRaises(ValueError):
+                shard_linear(qlin, "sharded-to-all", segments=[528])
+
+            # Boundaries stay exact when the input size is not a power of two
+            step1, step2 = 15 * 64, 7 * 64
+            seg = step1 * world.size()
+            dims = seg + step2 * world.size()
+            qlin2 = exact(nn.Linear(dims, 32).to_quantized())
+            slin4 = shard_linear(qlin2, "sharded-to-all", segments=[seg])
+            x2 = mx.random.randint(-4, 5, (4, dims)).astype(mx.float32)
+            lo1 = world.rank() * step1
+            lo2 = seg + world.rank() * step2
+            x2_part = mx.concatenate(
+                [x2[:, lo1 : lo1 + step1], x2[:, lo2 : lo2 + step2]], axis=1
+            )
+            self.assertTrue(mx.array_equal(qlin2(x2), slin4(x2_part)))
 
             # Test non-affine quantization modes (mxfp8)
             qlin_mxfp8 = lin.to_quantized(group_size=32, bits=8, mode="mxfp8")
@@ -265,6 +326,14 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
             )
         )
 
+    def test_sharded_to_all_bias(self):
+        # The bias is added after the sum, so all ranks must hold the same bias
+        world = mx.distributed.init()
+        mx.random.seed(world.rank())
+        layer = nn.ShardedToAllLinear(16, 4)
+        biases = mx.distributed.all_gather(layer.bias[None])
+        self.assertTrue(mx.all(biases == biases[0]).item())
+
     def test_shard_predicate(self):
         mx.random.seed(0xF0F0F0F0)
 
@@ -377,6 +446,29 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
                 )
             )
 
+    def test_clip_grad_norm_sharded_float16(self):
+        world = mx.distributed.init()
+        N = world.size()
+
+        # 300^2 overflows float16
+        grads_slice = {"a": mx.full((4,), 300.0, dtype=mx.float16)}
+        expected_norm = math.sqrt(N * 4) * 300.0
+
+        for max_norm in (1.0, 1e-5):
+            clipped, grad_norm = clip_grad_norm_sharded(
+                grads_slice, max_norm=max_norm, group=world
+            )
+            mx.eval(clipped, grad_norm)
+            self.assertEqual(grad_norm.dtype, mx.float32)
+            self.assertTrue(
+                mx.allclose(grad_norm, mx.array(expected_norm), rtol=self.rtol)
+            )
+            self.assertEqual(clipped["a"].dtype, mx.float16)
+            expected = 300.0 * max_norm / expected_norm
+            self.assertTrue(
+                mx.allclose(clipped["a"], mx.array(expected), rtol=1e-3, atol=1e-7)
+            )
+
     def test_jaccl_all_gather_factory_validation(self):
         # A custom side-channel factory is only valid with the jaccl backend.
         with self.assertRaises(ValueError):
@@ -388,3 +480,24 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
         # The factory must be callable.
         with self.assertRaises(TypeError):
             mx.distributed.init(backend="jaccl", all_gather_factory="not_callable")
+
+    def test_shard_inplace_quantized_segments(self):
+        # Integer segments count inputs, not packed words
+        mx.random.seed(0xF0F0F0F0)
+        world = mx.distributed.init()
+        step = 512 // world.size()
+        lo = world.rank() * step
+        x = mx.random.normal((4, 1024))
+        x_part = mx.concatenate(
+            [x[:, lo : lo + step], x[:, 512 + lo : 512 + lo + step]], axis=1
+        )
+        qlin = nn.Linear(1024, 32, bias=False).to_quantized()
+        y = qlin(x)
+        shard_inplace(qlin, "sharded-to-all", segments=[512])
+        y_part = mx.distributed.all_sum(qlin(x_part))
+        self.assertTrue(mx.allclose(y, y_part, atol=self.atol, rtol=self.rtol))
+
+        # A segment must split into whole quantization groups
+        with self.assertRaises(ValueError):
+            qlin = nn.Linear(1024, 32).to_quantized()
+            shard_inplace(qlin, "sharded-to-all", segments=[528])

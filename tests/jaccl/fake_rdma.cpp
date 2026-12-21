@@ -138,7 +138,16 @@ Connection::Connection(Connection&& other) : Connection(nullptr) {
   std::swap(queue_pair, other.queue_pair);
   std::swap(src, other.src);
   std::swap(source_gid_index, other.source_gid_index);
+  std::swap(failure_, other.failure_);
+  std::swap(empty_polls_, other.empty_polls_);
+  std::swap(stall_start_, other.stall_start_);
+  std::swap(last_query_, other.last_query_);
 }
+
+// The fixture injects completion errors and deadlines instead of a real QP.
+void Connection::check_stalled() const { throw_if_failed(); }
+void Connection::check_stall_end() const {}
+void Connection::destroy_queues() { release(); }
 
 Connection::~Connection() {
   delete ctx;
@@ -161,6 +170,7 @@ IBVWrapper::IBVWrapper() : librdma_handle_(nullptr) {
   dealloc_pd = nullptr;
   query_port = nullptr;
   query_gid = nullptr;
+  query_qp = nullptr;
   modify_qp = nullptr;
   reg_mr = nullptr;
   destroy_qp = destroy_queue_pair;

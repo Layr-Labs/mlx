@@ -60,23 +60,31 @@ class CudaAllocator : public allocator::Allocator {
   void move_to_unified_memory(CudaBuffer& buf, cudaStream_t stream = nullptr);
 
   MemorySnapshot get_memory_snapshot();
+  // Replace the memory of |buf| with memory on |device| and copy the data
+  // over synchronously.
+  void move_to_device_memory(CudaBuffer& buf, CommandEncoder& encoder);
+
   size_t get_active_memory() const;
   size_t get_peak_memory() const;
   void reset_peak_memory();
   size_t get_memory_limit();
+  bool over_memory_limit();
   size_t set_memory_limit(size_t limit);
   size_t get_cache_memory() const;
   size_t set_cache_limit(size_t limit);
   void clear_cache();
 
  private:
+  size_t memory_limit_locked();
   void free_cuda_buffer(CudaBuffer* buf);
-  void free_async(CudaBuffer& buf, cudaStream_t stream = nullptr);
+  void* cuda_malloc_async(size_t size, int device, cudaStream_t stream);
+  void
+  cuda_free_async(void* data, int device = -1, cudaStream_t stream = nullptr);
 
   CudaAllocator();
   friend CudaAllocator& allocator();
 
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   size_t memory_limit_;
   size_t free_limit_;
   size_t total_memory_;

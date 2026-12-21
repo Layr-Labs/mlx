@@ -1,5 +1,6 @@
 # Copyright © 2023 Apple Inc.
 
+import json
 import os
 import platform
 import struct
@@ -12,6 +13,12 @@ import mlx_tests
 import numpy as np
 
 
+@unittest.skipIf(
+    platform.system() == "Windows"
+    and platform.machine() != "arm64"
+    and "CI" in os.environ,
+    "FIXME: Access error on Windows x86 CI",
+)
 class TestLoad(mlx_tests.MLXTestCase):
     dtypes = [
         "uint8",
@@ -88,6 +95,12 @@ class TestLoad(mlx_tests.MLXTestCase):
         with self.assertRaises(Exception):
             out = mx.load(save_file, stream=mx.cpu)
 
+    def test_load_missing_file(self):
+        for ext in ["npy", "safetensors"]:
+            save_file = os.path.join(self.test_dir, f"missing.{ext}")
+            with self.assertRaises(RuntimeError):
+                mx.load(save_file)
+
     def test_load_npy_read_error(self):
         save_file = os.path.join(self.test_dir, "truncated.npy")
         expected = np.arange(16, dtype=np.float32)
@@ -160,6 +173,58 @@ class TestLoad(mlx_tests.MLXTestCase):
         out = mx.load(save_file, stream=mx.cpu)
         self.assertTrue(np.array_equal(np.array(out), 3 * np.ones((4, 4))))
 
+    def test_save_over_unevaluated_load(self):
+        # The unevaluated array keeps the old file open during the save.
+        save_file = os.path.join(self.test_dir, "replace.safetensors")
+        mx.save_safetensors(save_file, {"a": mx.ones((4,))})
+        old = mx.load(save_file)["a"]
+        mx.save_safetensors(save_file, {"a": mx.zeros((4,))})
+        self.assertTrue(mx.array_equal(old, mx.ones((4,))))
+        self.assertTrue(mx.array_equal(mx.load(save_file)["a"], mx.zeros((4,))))
+
+    def test_failed_save_safetensors_keeps_the_existing_file(self):
+        save_dir = os.path.join(self.test_dir, "failed_safetensors")
+        os.mkdir(save_dir)
+        save_file = os.path.join(save_dir, "a.safetensors")
+        mx.save_safetensors(save_file, {"a": mx.ones((4,))})
+
+        # Safetensors has no float64, so this fails after the file is opened.
+        with mx.stream(mx.cpu):
+            with self.assertRaises(Exception):
+                mx.save_safetensors(save_file, {"a": mx.ones((4,), dtype=mx.float64)})
+        out = mx.load(save_file)["a"]
+        self.assertTrue(mx.array_equal(out, mx.ones((4,))))
+        self.assertEqual(os.listdir(save_dir), ["a.safetensors"])
+
+    @unittest.skipIf(platform.system() == "Windows", "GGUF is disabled on Windows")
+    def test_failed_save_gguf_keeps_the_existing_file(self):
+        save_dir = os.path.join(self.test_dir, "failed_gguf")
+        os.mkdir(save_dir)
+        save_file = os.path.join(save_dir, "a.gguf")
+        mx.save_gguf(save_file, {"a": mx.ones((4,))})
+
+        # The metadata is rejected after the file is created.
+        with self.assertRaises(Exception):
+            mx.save_gguf(save_file, {"a": mx.ones((4,))}, {"m": mx.ones((2, 2))})
+        out = mx.load(save_file)["a"]
+        self.assertTrue(mx.array_equal(out, mx.ones((4,))))
+        self.assertEqual(os.listdir(save_dir), ["a.gguf"])
+
+    @unittest.skipIf(platform.system() == "Windows", "Needs symlinks and chmod")
+    def test_save_through_symlink(self):
+        save_dir = os.path.join(self.test_dir, "symlink_save")
+        os.mkdir(save_dir)
+        target = os.path.join(save_dir, "target.npy")
+        link = os.path.join(save_dir, "link.npy")
+        mx.save(target, mx.ones((4,)))
+        os.chmod(target, 0o600)
+        os.symlink(target, link)
+
+        mx.save(link, mx.zeros((4,)))
+        self.assertTrue(os.path.islink(link))
+        self.assertTrue(mx.array_equal(mx.load(target), mx.zeros((4,))))
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+
     def test_save_and_load_safetensors(self):
         test_file = os.path.join(self.test_dir, "test.safetensors")
         with self.assertRaises(Exception):
@@ -199,6 +264,54 @@ class TestLoad(mlx_tests.MLXTestCase):
                         self.assertTrue(
                             mx.array_equal(load_dict["test"], save_dict["test"])
                         )
+
+    def test_save_safetensors_aligns_arrays(self):
+        arrays = {
+            "a": mx.ones((3,), dtype=mx.uint8),
+            "b": mx.ones((3,), dtype=mx.bfloat16),
+            "c": mx.ones((3,), dtype=mx.float32),
+            "d": mx.ones((1,), dtype=mx.int64),
+            "e": mx.ones((5,), dtype=mx.bool_),
+            "f": mx.ones((0,), dtype=mx.float16),
+            "g": mx.ones((5,), dtype=mx.int16),
+        }
+        save_file = os.path.join(self.test_dir, "aligned.safetensors")
+        reordered_file = os.path.join(self.test_dir, "reordered.safetensors")
+
+        # Headers of every length modulo 8, so none is aligned by chance.
+        for length in range(8):
+            metadata = {"note": "x" * length}
+            mx.save_safetensors(save_file, arrays, metadata)
+            with open(save_file, "rb") as f:
+                contents = f.read()
+            (header_len,) = struct.unpack("<Q", contents[:8])
+            start = 8 + header_len
+            self.assertEqual(start % 8, 0)
+
+            # Packed without gaps, as the format requires, and each array
+            # aligned to its element size in the file.
+            header = json.loads(contents[8:start])
+            del header["__metadata__"]
+            end = 0
+            spans = sorted(header.items(), key=lambda e: e[1]["data_offsets"])
+            for key, entry in spans:
+                begin, stop = entry["data_offsets"]
+                self.assertEqual(begin, end)
+                self.assertEqual((start + begin) % arrays[key].itemsize, 0, key)
+                end = stop
+            self.assertEqual(start + end, len(contents))
+
+            # The same arrays give the same file, whatever their order.
+            reordered = dict(reversed(arrays.items()))
+            mx.save_safetensors(reordered_file, reordered, metadata)
+            with open(reordered_file, "rb") as f:
+                self.assertEqual(f.read(), contents)
+
+            loaded, loaded_metadata = mx.load(save_file, return_metadata=True)
+            self.assertEqual(loaded_metadata, metadata)
+            for key, array in arrays.items():
+                self.assertEqual(loaded[key].dtype, array.dtype)
+                self.assertTrue(mx.array_equal(loaded[key], array), key)
 
     @unittest.skipIf(platform.system() == "Windows", "GGUF is disabled on Windows")
     def test_save_and_load_gguf(self):

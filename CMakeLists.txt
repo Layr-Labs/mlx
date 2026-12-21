@@ -124,6 +124,14 @@ if(USE_UBSAN)
   else()
     list(APPEND SANITIZER_COMPILE_FLAGS -fsanitize=undefined)
     list(APPEND SANITIZER_LINK_FLAGS -fsanitize=undefined)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      # Not part of the installed targets, and nvcc does not know this flag.
+      list(
+        APPEND
+        SANITIZER_COMPILE_FLAGS
+        "$<$<COMPILE_LANGUAGE:CXX>:$<BUILD_INTERFACE:-fsanitize-ignorelist=${CMAKE_CURRENT_SOURCE_DIR}/cmake/ubsan_ignorelist.txt>>"
+      )
+    endif()
   endif()
 endif()
 
@@ -133,8 +141,6 @@ if(USE_TSAN)
       FATAL_ERROR
         "ThreadSanitizer (TSan) is not supported by the MSVC compiler. Please use Clang or GCC."
     )
-  elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    message(FATAL_ERROR "ThreadSanitizer (TSan) is not supported on macOS.")
   else()
     list(APPEND SANITIZER_COMPILE_FLAGS -fsanitize=thread)
     list(APPEND SANITIZER_LINK_FLAGS -fsanitize=thread)
@@ -228,12 +234,20 @@ if(MLX_BUILD_METAL)
 
   set(METAL_CPP_URL
       https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip)
-  FetchContent_Declare(metal_cpp URL ${METAL_CPP_URL})
+  FetchContent_Declare(
+    metal_cpp
+    URL ${METAL_CPP_URL}
+    URL_HASH
+      SHA256=4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4)
   FetchContent_MakeAvailable(metal_cpp)
   target_include_directories(
     mlx PUBLIC $<BUILD_INTERFACE:${metal_cpp_SOURCE_DIR}>
                $<INSTALL_INTERFACE:include/metal_cpp>)
   target_link_libraries(mlx PUBLIC ${METAL_LIB} ${FOUNDATION_LIB} ${QUARTZ_LIB})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    find_library(IOKIT_LIB IOKit)
+    target_link_libraries(mlx PRIVATE ${IOKIT_LIB})
+  endif()
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -243,10 +257,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(WIN32)
-  if(MSVC)
-    # GGUF does not build with MSVC.
-    set(MLX_BUILD_GGUF OFF)
-  endif()
+  # GGUF does not build on Windows, as gguflib includes sys/mman.h.
+  set(MLX_BUILD_GGUF OFF)
   # Generate DLL and EXE in the same dir, otherwise EXE will not be able to run.
   # This is only done when MLX is built as the top project.
   if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
@@ -264,7 +276,7 @@ if(WIN32)
   endblock()
   target_include_directories(mlx PRIVATE "${dlfcn-win32_SOURCE_DIR}/src")
   target_sources(mlx PRIVATE "${dlfcn-win32_SOURCE_DIR}/src/dlfcn.c")
-  target_link_libraries(mlx PRIVATE Psapi.lib)
+  target_link_libraries(mlx PRIVATE psapi)
 endif()
 
 if(MLX_BUILD_CPU)
@@ -281,7 +293,7 @@ if(MLX_BUILD_CPU)
     target_link_libraries(mlx PUBLIC ${ACCELERATE_LIBRARY})
     add_compile_definitions(MLX_USE_ACCELERATE)
     add_compile_definitions(ACCELERATE_NEW_LAPACK)
-  elseif(WIN32)
+  elseif(WIN32 AND NOT BLA_VENDOR)
     if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ARM64")
       set(OPENBLAS_ZIP "OpenBLAS-0.3.33-woa64-dll.zip")
       set(OPENBLAS_LIB "openblas")
@@ -390,7 +402,7 @@ target_link_libraries(mlx PRIVATE $<BUILD_INTERFACE:fmt::fmt-header-only>)
 if(MLX_BUILD_PYTHON_BINDINGS)
   message(STATUS "Building Python bindings.")
   find_package(
-    Python 3.10
+    Python 3.11
     COMPONENTS Interpreter Development.Module
     REQUIRED)
   FetchContent_Declare(
@@ -420,8 +432,10 @@ endif()
 include(GNUInstallDirs)
 
 if(WIN32)
-  # Install DLLs to the same dir with extension file (core.pyd) on Windows.
-  set(CMAKE_INSTALL_BINDIR ".")
+  if(MLX_BUILD_PYTHON_BINDINGS)
+    # Install DLLs to the same dir with extension file (core.pyd) on Windows.
+    set(CMAKE_INSTALL_BINDIR ".")
+  endif()
   if(MLX_BUILD_CPU)
     # Install OpenBLAS.
     install(FILES ${OPENBLAS_DLL_FILE} TYPE BIN)

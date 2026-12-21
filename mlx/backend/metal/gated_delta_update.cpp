@@ -1,5 +1,6 @@
 // Copyright © 2026 Apple Inc.
-#include <sstream>
+
+#include <fmt/format.h>
 
 #include "mlx/backend/common/compiled.h"
 #include "mlx/backend/gpu/copy.h"
@@ -14,19 +15,33 @@ namespace mlx::core::fast {
 
 namespace {
 
-inline int gated_delta_chunk_size(int T) {
-  const bool nax = metal::is_nax_available();
-  const int C = env::get_var("GATED_DELTA_CHUNK", T > 8 ? (nax ? 16 : 8) : 1);
+inline int gated_delta_chunk_size(Dtype dtype, bool vectorized_g, int T) {
+  if (vectorized_g) {
+    // Only sequential kernel supports vectorized g.
+    return 1;
+  }
+  bool nax =
+      metal::is_nax_available() && (env::enable_tf32() || dtype != float32);
+  // config::get keeps the default, so it must not depend on T.
+  int C = config::get("MLX_GATED_DELTA_CHUNK", -1);
+  if (C < 0) {
+    C = T > 8 ? (nax ? 16 : 8) : 1;
+  }
   return (C == 16 && !nax) ? 8 : C;
 }
 
-inline int gated_delta_chunk_size_vjp() {
-  const bool nax = metal::is_nax_available();
-  return nax ? env::get_var("GATED_DELTA_CHUNK_VJP", 16) : 1;
+inline int gated_delta_chunk_size_vjp(Dtype dtype, bool vectorized_g) {
+  if (vectorized_g) {
+    // Only sequential kernel supports vectorized g.
+    return 1;
+  }
+  bool nax =
+      metal::is_nax_available() && (env::enable_tf32() || dtype != float32);
+  return nax ? config::get("MLX_GATED_DELTA_CHUNK_VJP", 16) : 1;
 }
 
 inline int gated_delta_ckpt(int chunk) {
-  int c = env::get_var("GATED_DELTA_CKPT", 16);
+  int c = config::get("MLX_GATED_DELTA_CKPT", 16);
   if (c != 1 && c != 4 && c != 8 && c != 16) {
     c = 16;
   }
@@ -66,16 +81,13 @@ array scratch_alloc(Shape shape, Dtype dt, const Stream& s) {
 } // namespace
 
 bool GatedDeltaUpdate::use_fallback(
-    const int Hk,
-    const int Dk,
-    const int Hv,
-    const int Dv,
-    const bool has_mask,
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
+    bool has_mask,
     Stream s) {
   if (s.device == Device::cpu) {
-    return true;
-  }
-  if (has_mask) {
     return true;
   }
   return !supported_gated_delta_shape(Hk, Dk, Hv, Dv);
@@ -87,15 +99,30 @@ void GatedDeltaUpdate::eval_gpu(
   auto& s = stream();
   auto& d = metal::device(s.device);
 
+  auto& out = outputs[0];
+  auto& hf = outputs[1];
+
+  // With no steps the final state is the initial state
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    if (hf.size() == 0) {
+      hf.set_data(allocator::malloc(0));
+    } else {
+      copy_gpu(inputs[5], hf, CopyType::General, s);
+    }
+    return;
+  }
+
   auto q = ensure_row_contiguous(inputs[0], d, s);
   auto k = ensure_row_contiguous(inputs[1], d, s);
   auto v = ensure_row_contiguous(inputs[2], d, s);
   auto g = ensure_row_contiguous(inputs[3], d, s);
   auto beta = ensure_row_contiguous(inputs[4], d, s);
   auto h0 = ensure_row_contiguous(inputs[5], d, s);
-
-  auto& out = outputs[0];
-  auto& hf = outputs[1];
+  bool has_mask = inputs.size() > 6;
+  std::optional<array> mask = has_mask
+      ? std::optional<array>(ensure_row_contiguous(inputs[6], d, s))
+      : std::nullopt;
 
   int B = q.shape(0);
   int T = q.shape(1);
@@ -104,21 +131,21 @@ void GatedDeltaUpdate::eval_gpu(
   int Hv = v.shape(2);
   int Dv = v.shape(3);
 
-  int C = gated_delta_chunk_size(T);
+  bool vectorized_g = (g.ndim() == 4);
+  // Only the sequential kernel supports masks and intermediate states.
+  bool store_steps = state_step_ > 0;
+  int C = (store_steps || has_mask)
+      ? 1
+      : gated_delta_chunk_size(q.dtype(), vectorized_g, T);
   const int ckpt = gated_delta_ckpt(C);
 
-  std::string suffix = get_type_string(q.dtype()) + "_" + std::to_string(Dk) +
-      "_" + std::to_string(Dv) + "_" + std::to_string(Hk) + "_" +
-      std::to_string(Hv);
+  std::string suffix =
+      fmt::format("{}_{}_{}_{}_{}", get_type_string(q.dtype()), Dk, Dv, Hk, Hv);
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
   out.set_data(allocator::malloc(out.nbytes()));
   hf.set_data(allocator::malloc(hf.nbytes()));
-
-  array zero(0, out.dtype());
-  compute_encoder.add_temporary(zero);
-  fill_gpu(zero, out, s);
 
   // The forward is inference-only here: the vjp runs its own save pass. The
   // kernel declares buffers 9, 10 and 11 unconditionally, so bind a placeholder
@@ -126,14 +153,17 @@ void GatedDeltaUpdate::eval_gpu(
   bool save_state = false;
   metal::MTLFCList func_consts = {
       {&save_state, MTL::DataType::DataTypeBool, 200},
+      {&vectorized_g, MTL::DataType::DataTypeBool, 201},
+      {&store_steps, MTL::DataType::DataTypeBool, 202},
+      {&has_mask, MTL::DataType::DataTypeBool, 203},
   };
 
   array dummy = scratch_alloc({1}, float32, s);
 
   switch (C) {
     case 16: {
-      std::string base_name = "gated_delta_fused_nax_" + suffix + "_" +
-          std::to_string(C) + "_" + std::to_string(ckpt);
+      std::string base_name =
+          fmt::format("gated_delta_fused_nax_{}_{}_{}", suffix, C, ckpt);
 
       auto delta_kernel = get_gated_delta_nax_kernel(
           d, base_name, base_name, func_consts, q, Dk, Dv, Hk, Hv, C, ckpt);
@@ -159,7 +189,7 @@ void GatedDeltaUpdate::eval_gpu(
     }
     case 8: {
       std::string base_name =
-          "gated_delta_fused_chunk_" + suffix + "_" + std::to_string(C);
+          fmt::format("gated_delta_fused_chunk_{}_{}", suffix, C);
 
       auto delta_kernel =
           get_gated_delta_kernel(d, base_name, base_name, func_consts);
@@ -185,10 +215,20 @@ void GatedDeltaUpdate::eval_gpu(
       // Ckpt is a template parameter now, so even the inference path has to
       // name one; it just never stores.
       std::string base_name =
-          "seq_gated_delta_" + suffix + "_" + std::to_string(ckpt);
+          fmt::format("seq_gated_delta_{}_{}", suffix, ckpt);
+      std::string hash_name = base_name;
+      if (vectorized_g) {
+        hash_name += "_vecg";
+      }
+      if (store_steps) {
+        hash_name += "_steps";
+      }
+      if (has_mask) {
+        hash_name += "_mask";
+      }
 
       auto delta_kernel =
-          get_gated_delta_kernel(d, base_name, base_name, func_consts);
+          get_gated_delta_kernel(d, base_name, hash_name, func_consts);
 
       compute_encoder.set_compute_pipeline_state(delta_kernel);
 
@@ -203,6 +243,14 @@ void GatedDeltaUpdate::eval_gpu(
       compute_encoder.set_output_array(hf, 7);
       compute_encoder.set_bytes(T, 8);
       // Slot 9 is gated off by the function constant, so it stays unbound.
+      if (store_steps) {
+        size_t state_stride = size_t(B) * Hv * Dv * Dk;
+        compute_encoder.set_bytes(state_step_, 10);
+        compute_encoder.set_bytes(state_stride, 11);
+      }
+      if (has_mask) {
+        compute_encoder.set_input_array(*mask, 12);
+      }
 
       auto grid = MTL::Size(32, Dv, B * Hv);
       auto threads = MTL::Size(32, 4, 1);
@@ -220,15 +268,12 @@ void GatedDeltaUpdate::eval_gpu(
 // BACKWARD PASS STUFF //
 /////////////////////////
 bool GatedDeltaUpdateVJP::use_fallback(
-    const int Hk,
-    const int Dk,
-    const int Hv,
-    const int Dv,
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
     Stream s) {
   if (s.device == Device::cpu) {
-    return true;
-  }
-  if (env::get_var("GATED_DELTA_VJP_FALLBACK", 0) != 0) {
     return true;
   }
   return !supported_gated_delta_shape(Hk, Dk, Hv, Dv);
@@ -241,6 +286,15 @@ void GatedDeltaUpdateVJP::eval_gpu(
   // Outputs are dq, dk, dv, dg, db, dh0
   auto& s = stream();
   auto& d = metal::device(s.device);
+
+  // With no steps the initial state gradient is the final state cotangent
+  if (inputs[0].size() == 0) {
+    for (int i = 0; i < 5; i++) {
+      outputs[i].set_data(allocator::malloc(0));
+    }
+    copy_gpu(inputs[7], outputs[5], CopyType::General, s);
+    return;
+  }
 
   auto q = ensure_row_contiguous(inputs[0], d, s);
   auto k = ensure_row_contiguous(inputs[1], d, s);
@@ -259,7 +313,8 @@ void GatedDeltaUpdateVJP::eval_gpu(
   int Dv = v.shape(3);
 
   // 16 = chunked NAX, anything else = sequential.
-  int C = gated_delta_chunk_size_vjp();
+  bool vectorized_g = (g.ndim() == 4);
+  int C = gated_delta_chunk_size_vjp(q.dtype(), vectorized_g);
   const bool chunked = (C == 16);
 
   const int n_chunks = (T + 15) / 16;
@@ -319,29 +374,36 @@ void GatedDeltaUpdateVJP::eval_gpu(
   array y_scratch = scratch_alloc({B, T, Hv, Dv}, q.dtype(), s);
   array hf_scratch = scratch_alloc({B, Hv, Dv, Dk}, float32, s);
 
-  std::string suffix = get_type_string(q.dtype()) + "_" + std::to_string(Dk) +
-      "_" + std::to_string(Dv) + "_" + std::to_string(Hk) + "_" +
-      std::to_string(Hv);
+  std::string suffix =
+      fmt::format("{}_{}_{}_{}_{}", get_type_string(q.dtype()), Dk, Dv, Hk, Hv);
 
   bool save_state = true;
+  bool store_steps = false;
+  bool has_mask = false;
   metal::MTLFCList save_consts = {
       {&save_state, MTL::DataType::DataTypeBool, 200},
+      {&vectorized_g, MTL::DataType::DataTypeBool, 201},
+      {&store_steps, MTL::DataType::DataTypeBool, 202},
+      {&has_mask, MTL::DataType::DataTypeBool, 203},
+  };
+  metal::MTLFCList vjp_consts = {
+      {&vectorized_g, MTL::DataType::DataTypeBool, 201},
   };
   metal::MTLFCList no_consts = {};
 
   switch (C) {
     case 16: {
-      const std::string ckpt_suffix =
-          "_" + std::to_string(C) + "_" + std::to_string(ckpt);
+      const std::string ckpt_suffix = fmt::format("_{}_{}", C, ckpt);
 
       // Forward save pass.
       {
-        std::string base_name = "gated_delta_fused_nax_" + suffix + ckpt_suffix;
+        std::string base_name =
+            fmt::format("gated_delta_fused_nax_{}{}", suffix, ckpt_suffix);
 
         auto delta_kernel = get_gated_delta_nax_kernel(
             d,
             base_name,
-            base_name + "_save",
+            fmt::format("{}_save", base_name),
             save_consts,
             q,
             Dk,
@@ -372,7 +434,7 @@ void GatedDeltaUpdateVJP::eval_gpu(
 
       {
         std::string base_name =
-            "gated_delta_vjp_fused_nax_" + suffix + ckpt_suffix;
+            fmt::format("gated_delta_vjp_fused_nax_{}{}", suffix, ckpt_suffix);
 
         auto delta_kernel = get_gated_delta_vjp_nax_kernel(
             d,
@@ -416,8 +478,8 @@ void GatedDeltaUpdateVJP::eval_gpu(
       {
         int n_total = B * Hv;
 
-        std::string base_name = "gated_delta_dgamma_to_dg_" +
-            get_type_string(q.dtype()) + "_" + std::to_string(C);
+        std::string base_name = fmt::format(
+            "gated_delta_dgamma_to_dg_{}_{}", get_type_string(q.dtype()), C);
 
         auto dgamma_kernel = get_gated_delta_vjp_nax_kernel(
             d,
@@ -448,13 +510,17 @@ void GatedDeltaUpdateVJP::eval_gpu(
     }
     case 1:
     case 0: {
-      const std::string ckpt_suffix = "_" + std::to_string(ckpt);
+      const std::string ckpt_suffix = fmt::format("_{}", ckpt);
 
       {
-        std::string base_name = "seq_gated_delta_" + suffix + ckpt_suffix;
+        std::string base_name =
+            fmt::format("seq_gated_delta_{}{}", suffix, ckpt_suffix);
 
         auto delta_kernel = get_gated_delta_kernel(
-            d, base_name, base_name + "_save", save_consts);
+            d,
+            base_name,
+            vectorized_g ? base_name + "_save_vecg" : base_name + "_save",
+            save_consts);
 
         compute_encoder.set_compute_pipeline_state(delta_kernel);
         compute_encoder.set_input_array(q, 0);
@@ -474,10 +540,14 @@ void GatedDeltaUpdateVJP::eval_gpu(
       }
 
       {
-        std::string base_name = "seq_gated_delta_vjp_" + suffix + ckpt_suffix;
+        std::string base_name =
+            fmt::format("seq_gated_delta_vjp_{}{}", suffix, ckpt_suffix);
 
-        auto delta_kernel =
-            get_gated_delta_vjp_kernel(d, base_name, base_name, no_consts);
+        auto delta_kernel = get_gated_delta_vjp_kernel(
+            d,
+            base_name,
+            vectorized_g ? base_name + "_vecg" : base_name,
+            vjp_consts);
 
         compute_encoder.set_compute_pipeline_state(delta_kernel);
         compute_encoder.set_input_array(q, 0);

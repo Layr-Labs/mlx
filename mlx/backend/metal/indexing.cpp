@@ -95,7 +95,8 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   std::string idx_type_name = nidx ? type_to_name(inputs[1]) : "";
 
   if (src.flags().row_contiguous && nidx == 1 && axes_[0] == 0 &&
-      inputs[1].flags().row_contiguous && slice_size == src.strides()[0]) {
+      slice_sizes_[0] == 1 && inputs[1].flags().row_contiguous &&
+      slice_size == src.strides()[0]) {
     int work_per_thread = (slice_size > 8 && src.dtype().size() < 4) ? 2 : 1;
     auto& indices = inputs[1];
     std::string kernel_name = fmt::format(
@@ -651,17 +652,13 @@ void MaskedScatter::eval_gpu(const std::vector<array>& inputs, array& out) {
       ? CopyType::Scalar
       : (dst.flags().row_contiguous ? CopyType::Vector : CopyType::General);
   copy_gpu(dst, out, ct, s);
-  if (total == 0) {
+  if (total == 0 || src.size() == 0) {
     return;
   }
 
   array mask_flat = (mask.ndim() == 1)
       ? reshape_in_eval(mask, {mask.shape(0), 1}, s)
       : flatten_in_eval(mask, 1, -1, s);
-  if (mask_flat.data<void>() != mask.data<void>()) {
-    compute_encoder.add_temporary(mask_flat);
-  }
-
   if (!mask_flat.flags().row_contiguous) {
     mask_flat = contiguous_copy_gpu(mask_flat, s);
     compute_encoder.add_temporary(mask_flat);
@@ -802,7 +799,7 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   auto [ds, rc, cc] = check_contiguity(shape, strides[1]);
   bool out_contiguous = rc;
-  bool large = exceeds_int32(upd);
+  bool large = exceeds_int32(upd) || exceeds_int32(out);
   std::string kernel_name = fmt::format(
       "slice_update_{0}_{1}{2}_{3}_{4}_{5}_nw{6}_nd{7}",
       op_name,

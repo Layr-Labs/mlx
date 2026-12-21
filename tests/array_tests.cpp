@@ -1,8 +1,12 @@
 // Copyright © 2023 Apple Inc.
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <climits>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "doctest/doctest.h"
@@ -627,11 +631,11 @@ TEST_CASE("test make array from user buffer") {
   int size = 4096;
   std::vector<int> buffer(size, 0);
 
-  int count = 0;
-  auto deleter = [&count, data = buffer.data()](void* ptr) {
+  auto count = std::make_shared<std::atomic<int>>(0);
+  auto deleter = [count, data = buffer.data()](void* ptr) {
     // make sure pointer is correct
     if (ptr == data) {
-      count++;
+      ++*count;
     }
   };
 
@@ -645,8 +649,11 @@ TEST_CASE("test make array from user buffer") {
     auto expected = ones({4096});
     CHECK(array_equal(b, expected).item<bool>());
   }
-  // deleter should always get called
-  CHECK_EQ(count, 1);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (*count == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  CHECK_EQ(*count, 1);
 }
 
 TEST_CASE("test user buffer is not donated") {
@@ -761,6 +768,99 @@ TEST_CASE("test assigning a sibling over the last reference keeps the cycle") {
   last = last.siblings()[0];
   REQUIRE_EQ(last.siblings().size(), 1);
   CHECK(array_equal(last, array({2})).item<bool>());
+}
+
+namespace {
+
+constexpr int deep_graph_depth = 50000;
+
+// Set fake data as a tracker for the ArrayDesc's lifetime.
+std::weak_ptr<array::Data> track(array& a) {
+  a.set_data(allocator::malloc(0));
+  return a.data_shared_ptr();
+}
+
+} // namespace
+
+TEST_CASE("test destroying a deep graph") {
+  std::weak_ptr<array::Data> tracker;
+  {
+    array x({1.0f});
+    auto first = negative(x);
+    tracker = track(first);
+    x = first;
+    for (int i = 0; i < deep_graph_depth; ++i) {
+      x = negative(x);
+    }
+  }
+  CHECK(tracker.expired());
+}
+
+TEST_CASE("test destroying a deep graph with repeated inputs") {
+  std::weak_ptr<array::Data> tracker;
+  {
+    array x({1.0f});
+    auto first = add(x, x);
+    tracker = track(first);
+    x = first;
+    for (int i = 0; i < deep_graph_depth; ++i) {
+      x = add(x, x);
+    }
+  }
+  CHECK(tracker.expired());
+}
+
+TEST_CASE("test destroying a deep graph of multi-output primitives") {
+  std::weak_ptr<array::Data> both_used;
+  std::weak_ptr<array::Data> one_used;
+  {
+    array x({1.0f, 2.0f});
+    for (int i = 0; i < deep_graph_depth; ++i) {
+      auto halves = split(x, 2);
+      if (i == 0) {
+        both_used = track(halves[1]);
+      }
+      x = concatenate({halves[0], halves[1]});
+    }
+    for (int i = 0; i < deep_graph_depth; ++i) {
+      auto halves = split(x, 2);
+      if (i == 0) {
+        one_used = track(halves[1]);
+      }
+      x = concatenate({halves[0], halves[0]});
+    }
+  }
+  CHECK(both_used.expired());
+  CHECK(one_used.expired());
+}
+
+TEST_CASE("test destroying a deep graph whose levels have two inputs") {
+  std::weak_ptr<array::Data> tracker;
+  {
+    array x({1.0f});
+    auto first = negative(x);
+    tracker = track(first);
+    x = first;
+    for (int i = 0; i < deep_graph_depth; ++i) {
+      x = add(x, exp(array({static_cast<float>(i)})));
+    }
+  }
+  CHECK(tracker.expired());
+}
+
+TEST_CASE("test destroying a graph with unused outputs") {
+  std::weak_ptr<array::Data> used;
+  std::weak_ptr<array::Data> unused;
+  {
+    array x({1.0f, 2.0f, 3.0f});
+    auto thirds = split(x, 3);
+    used = track(thirds[0]);
+    unused = track(thirds[2]);
+    auto y = exp(thirds[0]);
+    thirds.clear();
+  }
+  CHECK(used.expired());
+  CHECK(unused.expired());
 }
 
 TEST_CASE("test unaligned scalar item") {

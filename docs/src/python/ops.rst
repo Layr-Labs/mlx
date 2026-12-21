@@ -127,6 +127,7 @@ Operations
    logical_xor
    logsumexp
    matmul
+   matrix_transpose
    max
    maximum
    mean
@@ -172,6 +173,7 @@ Operations
    searchsorted
    sigmoid
    sign
+   signbit
    sin
    sinh
    slice

@@ -1,6 +1,7 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/variant.h>
@@ -171,6 +172,87 @@ void init_linalg(nb::module_& parent_module) {
           (array(3.74166, dtype=float32), array(11.225, dtype=float32))
       )pbdoc");
   m.def(
+      "vector_norm",
+      [](const mx::array& x,
+         const std::variant<std::monostate, int, std::vector<int>>& axis_,
+         const bool keepdims,
+         const double ord,
+         const mx::StreamOrDevice stream) {
+        std::optional<std::vector<int>> axis = std::nullopt;
+        if (auto pv = std::get_if<int>(&axis_); pv) {
+          axis = std::vector<int>{*pv};
+        } else if (auto pv = std::get_if<std::vector<int>>(&axis_); pv) {
+          axis = *pv;
+        }
+        return mx::linalg::vector_norm(x, ord, axis, keepdims, stream);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "axis"_a = nb::none(),
+      "keepdims"_a = false,
+      "ord"_a = 2,
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def vector_norm(x: array, /, *, axis: None | int | list[int] = None, keepdims: bool = False, ord: int | float = 2, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Computes the vector norm of an array.
+
+        Args:
+          x (array): Input array.
+          axis (int or list[int], optional): Axis or axes along which to
+            compute vector norms. If ``None``, the vector norm is computed over
+            all array values. Default: ``None``.
+          keepdims (bool, optional): If ``True``, the normed axes are left in
+            the result as dimensions with size one. Default: ``False``.
+          ord (int or float, optional): Order of the norm. Default: ``2``.
+          stream (Stream, optional): Stream or device. Defaults to ``None``
+            in which case the default stream of the default device is used.
+
+        Returns:
+          array: The vector norm(s).
+      )pbdoc");
+  m.def(
+      "matrix_norm",
+      [](const mx::array& x,
+         const bool keepdims,
+         const std::variant<int, double, std::string>& ord_,
+         const mx::StreamOrDevice stream) {
+        std::vector<int> axis{-2, -1};
+        if (auto pv = std::get_if<std::string>(&ord_); pv) {
+          return mx::linalg::norm(x, *pv, axis, keepdims, stream);
+        }
+        double ord;
+        if (auto pv = std::get_if<int>(&ord_); pv) {
+          ord = *pv;
+        } else {
+          ord = std::get<double>(ord_);
+        }
+        return mx::linalg::norm(x, ord, axis, keepdims, stream);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "keepdims"_a = false,
+      "ord"_a = "fro",
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def matrix_norm(x: array, /, *, keepdims: bool = False, ord: int | float | str = 'fro', stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Computes the matrix norm over the last two axes.
+
+        Args:
+          x (array): Input array with at least two dimensions.
+          keepdims (bool, optional): If ``True``, the normed axes are left in
+            the result as dimensions with size one. Default: ``False``.
+          ord (int, float or str, optional): Order of the norm. Default: ``"fro"``.
+            The orders ``2``, ``-2`` and ``"nuc"`` use SVD and require a CPU
+            stream.
+          stream (Stream, optional): Stream or device. Defaults to ``None``
+            in which case the default stream of the default device is used.
+
+        Returns:
+          array: The matrix norm(s).
+      )pbdoc");
+  m.def(
       "qr",
       &mx::linalg::qr,
       "a"_a,
@@ -327,7 +409,7 @@ void init_linalg(nb::module_& parent_module) {
       nb::sig(
           "def cholesky_inv(a: array, upper: bool = False, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
-        Compute the inverse of a real symmetric positive semi-definite matrix using it's Cholesky decomposition.
+        Compute the inverse of a real symmetric positive semi-definite matrix using its Cholesky decomposition.
 
         Let :math:`\mathbf{A}` be a real symmetric positive semi-definite matrix and :math:`\mathbf{L}` its Cholesky decomposition such that:
 
@@ -348,8 +430,8 @@ void init_linalg(nb::module_& parent_module) {
         Args:
             a (array): Input array. This is the Cholesky factor
               :math:`\mathbf{L}`, not :math:`\mathbf{A}` itself.
-            upper (bool, optional): If ``True``, return the upper triangular Cholesky factor.
-              If ``False``, return the lower triangular Cholesky factor. Default: ``False``.
+            upper (bool, optional): If ``True``, assumes ``a`` is the upper triangular Cholesky factor.
+              If ``False``, assumes ``a`` is the lower triangular Cholesky factor. Default: ``False``.
             stream (Stream, optional): Stream or device. Defaults to ``None``
               in which case the default stream of the default device is used.
 
@@ -731,6 +813,74 @@ void init_linalg(nb::module_& parent_module) {
             >>> logabsdet
             array(0.693147, dtype=float32)
       )pbdoc");
+
+  m.def(
+      "diagonal",
+      [](const mx::array& a, int offset, mx::StreamOrDevice s) {
+        return mx::diagonal(a, offset, -2, -1, s);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "offset"_a = 0,
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def diagonal(a: array, /, *, offset: int = 0, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Extract the diagonal along the last two axes of ``a``.
+
+        This function differs from :func:`mlx.core.diagonal` in that it always
+        treats the last two axes as the matrix axes. :func:`mlx.core.diagonal`
+        uses the first two axes by default.
+
+        Args:
+            a (array): Input array with at least two dimensions.
+            offset (int, optional): Offset from the main diagonal. Default: ``0``.
+            stream (Stream, optional): Stream or device.
+
+        Returns:
+            array: The selected diagonals along the last axis.
+      )pbdoc");
+
+  m.def(
+      "trace",
+      [](const mx::array& a,
+         int offset,
+         std::optional<mx::Dtype> dtype,
+         mx::StreamOrDevice s) {
+        if (!dtype.has_value()) {
+          return mx::trace(a, offset, -2, -1, s);
+        }
+        return mx::trace(a, offset, -2, -1, dtype.value(), s);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "offset"_a = 0,
+      "dtype"_a = nb::none(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def trace(a: array, /, *, offset: int = 0, dtype: Dtype | None = None, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Sum the diagonal along the last two axes of ``a``.
+
+        This function differs from :func:`mlx.core.trace` in that it always
+        treats the last two axes as the matrix axes. :func:`mlx.core.trace`
+        uses the first two axes by default.
+
+        Args:
+            a (array): Input array with at least two dimensions.
+            offset (int, optional): Offset from the main diagonal. Default: ``0``.
+            dtype (Dtype, optional): Data type of the sum.
+            stream (Stream, optional): Stream or device.
+
+        Returns:
+            array: The sum of each selected diagonal.
+      )pbdoc");
+
   // Array API standard aliases (https://data-apis.org/array-api/latest/).
   parent_module.attr("matrix_norm") = m.attr("norm");
+  m.attr("matrix_transpose") = parent_module.attr("matrix_transpose");
+  m.attr("outer") = parent_module.attr("outer");
+  m.attr("matmul") = parent_module.attr("matmul");
+  m.attr("tensordot") = parent_module.attr("tensordot");
+  m.attr("vecdot") = parent_module.attr("vecdot");
 }

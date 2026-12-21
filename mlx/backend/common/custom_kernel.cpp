@@ -271,26 +271,41 @@ std::string write_template(
   return template_def.str();
 }
 
-std::string make_template_hash(const std::string& template_def) {
-  std::string template_hash;
-  template_hash.reserve(template_def.size());
-  for (size_t i = 0; i < template_def.size(); ++i) {
-    auto c = template_def[i];
-    if (c == '<' || c == '>' || c == '-') {
-      template_hash += '_';
-    } else if (
-        c == ',' && i + 1 < template_def.size() && template_def[i + 1] == ' ') {
-      template_hash += '_';
-      ++i;
-    } else {
-      template_hash += c;
+} // namespace
+
+std::string template_arguments_hash(
+    const std::vector<std::pair<std::string, TemplateArg>>& template_args) {
+  if (template_args.empty()) {
+    return "";
+  }
+
+  std::string hash;
+  hash.reserve(512);
+
+  for (const auto& [name, arg] : template_args) {
+    hash += "_";
+    hash += std::to_string(name.size());
+    hash += "_";
+    hash += name;
+    if (std::holds_alternative<int>(arg)) {
+      std::string number = std::to_string(std::get<int>(arg));
+      for (char& c : number) {
+        if (c == '-') {
+          c = '_';
+        }
+      }
+      hash += "_";
+      hash += number;
+    } else if (std::holds_alternative<bool>(arg)) {
+      hash += (std::get<bool>(arg)) ? "_t" : "_f";
+    } else if (std::holds_alternative<Dtype>(arg)) {
+      hash += "_";
+      hash += get_type_string(std::get<Dtype>(arg));
     }
   }
-  template_hash.pop_back();
-  return template_hash;
-}
 
-} // namespace
+  return hash;
+}
 
 CustomKernelFunction metal_kernel(
     const std::string& name,
@@ -537,9 +552,7 @@ CustomKernelFunction metal_kernel_with_fenced_inputs(
       std::string template_def = "";
       if (!template_args.empty()) {
         template_def = write_template(template_args);
-        auto template_hash = make_template_hash(template_def);
-        kernel_name += "_";
-        kernel_name += template_hash;
+        kernel_name += template_arguments_hash(template_args);
       }
 
       // The generated source depends on the dtypes of the inputs and outputs

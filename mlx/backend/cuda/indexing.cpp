@@ -18,6 +18,7 @@
 #include <nvrtc.h>
 #include <nvtx3/nvtx3.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <numeric>
 
@@ -61,6 +62,77 @@ void append_indices_arg(
 // through the strides (views) or a smaller span (broadcast arrays).
 inline bool exceeds_int32(const array& a) {
   return a.size() > INT32_MAX || a.data_size() > INT32_MAX;
+}
+
+inline bool is_aligned(const array& x, int bytes) {
+  return reinterpret_cast<uintptr_t>(gpu_ptr<void>(x)) % bytes == 0;
+}
+
+// Add full rows of half or bfloat16 updates along axis 0. Return false if the
+// inputs can not use this kernel.
+bool scatter_add_rows(
+    const array& upd,
+    const array& indices,
+    array& out,
+    cu::CommandEncoder& encoder) {
+  int idx_ndim = indices.ndim();
+  if ((out.dtype() != float16 && out.dtype() != bfloat16) ||
+      upd.shape(idx_ndim) != 1 ||
+      !std::equal(
+          upd.shape().begin() + idx_ndim + 1,
+          upd.shape().end(),
+          out.shape().begin() + 1)) {
+    return false;
+  }
+  int64_t num_rows = indices.size();
+  int64_t row_bytes = upd.nbytes() / num_rows;
+  if (row_bytes % 4 != 0 || !indices.flags().row_contiguous ||
+      !upd.flags().row_contiguous || !out.flags().row_contiguous ||
+      !is_aligned(upd, 4) || !is_aligned(out, 4)) {
+    return false;
+  }
+  int64_t row_size = row_bytes / 4;
+
+  // Use 256 threads, with a power of 2 of them on each row. Split a wide row
+  // over more blocks, so that each thread adds about 8 pairs.
+  int threads_per_row = 1;
+  while (threads_per_row < row_size && threads_per_row < 256) {
+    threads_per_row *= 2;
+  }
+  int rows_per_block = 256 / threads_per_row;
+  int64_t blocks_per_row =
+      std::min<int64_t>(cuda::ceil_div(row_size, 256 * 8), 65535);
+  dim3 num_blocks(cuda::ceil_div(num_rows, rows_per_block), blocks_per_row);
+  dim3 block_dims(threads_per_row, rows_per_block);
+
+  std::string module_name = fmt::format(
+      "scatter_add_rows_{}_{}",
+      dtype_to_string(out.dtype()),
+      dtype_to_string(indices.dtype()));
+  std::string kernel_name = fmt::format(
+      "mlx::core::cu::scatter_add_rows<{}, {}>",
+      dtype_to_cuda_type(out.dtype()),
+      dtype_to_cuda_type(indices.dtype()));
+  cu::JitModule& mod = cu::get_jit_module(encoder.device(), module_name, [&]() {
+    return std::make_tuple(
+        false, jit_source_scatter, std::vector<std::string>{kernel_name});
+  });
+
+  cu::KernelArgs args;
+  args.append(upd);
+  args.append(out);
+  args.append(indices);
+  args.append<int64_t>(num_rows);
+  args.append<int32_t>(out.shape(0));
+  args.append<int64_t>(row_size);
+
+  encoder.set_input_array(upd);
+  encoder.set_input_array(indices);
+  encoder.set_output_array(out);
+  auto kernel = mod.get_kernel(kernel_name);
+  encoder.add_kernel_node_raw(
+      kernel, num_blocks, block_dims, {}, 0, args.args());
+  return true;
 }
 
 } // namespace
@@ -175,6 +247,14 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
   Dtype idx_dtype = nidx > 0 ? inputs[1].dtype() : int32;
   int32_t idx_ndim = nidx > 0 ? inputs[1].ndim() : 0;
 
+  auto& s = stream();
+  auto& encoder = cu::get_command_encoder(s);
+
+  if (reduce_type_ == Scatter::Sum && nidx == 1 && axes_[0] == 0 &&
+      scatter_add_rows(upd, inputs[1], out, encoder)) {
+    return;
+  }
+
   bool large_out = out.size() > INT32_MAX;
   bool large_idx = false;
   for (int i = 1; i <= nidx; ++i) {
@@ -196,9 +276,6 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
       dtype_to_string(idx_dtype),
       op,
       nidx);
-
-  auto& s = stream();
-  auto& encoder = cu::get_command_encoder(s);
 
   cu::JitModule& mod = cu::get_jit_module(encoder.device(), module_name, [&]() {
     std::vector<std::string> kernel_names;
@@ -479,9 +556,6 @@ void MaskedScatter::eval_gpu(const std::vector<array>& inputs, array& out) {
   array mask_flat = (mask.ndim() == 1)
       ? reshape_in_eval(mask, {mask.shape(0), 1}, s)
       : flatten_in_eval(mask, 1, -1, s);
-  if (gpu_ptr<void>(mask_flat) != gpu_ptr<void>(mask)) {
-    encoder.add_temporary(mask_flat);
-  }
   if (!mask_flat.flags().row_contiguous) {
     mask_flat = contiguous_copy_gpu(mask_flat, s);
     encoder.add_temporary(mask_flat);
@@ -591,6 +665,7 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
   nvtx3::scoped_range r("SliceUpdate::eval_gpu");
   assert(inputs.size() == 2);
   if (out.size() == 0) {
+    out.set_data(cu::malloc_async(0, cu::get_command_encoder(stream())));
     return;
   }
 
@@ -640,7 +715,7 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
   bool upd_contiguous = upd.flags().row_contiguous;
   bool upd_scalar = upd.data_size() == 1;
   bool out_contiguous = rc;
-  bool large = exceeds_int32(upd);
+  bool large = exceeds_int32(upd) || exceeds_int32(out);
   std::string module_name =
       fmt::format("slice_update_{}_{}", op_name, dtype_to_string(out.dtype()));
 

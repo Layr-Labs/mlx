@@ -46,6 +46,7 @@ class TestVmap(mlx_tests.MLXTestCase):
             "rsqrt",
             "sigmoid",
             "sign",
+            "signbit",
             "sin",
             "sqrt",
             "square",
@@ -65,6 +66,12 @@ class TestVmap(mlx_tests.MLXTestCase):
 
                 y = mx.vmap(op, in_axes=1, out_axes=1)(x)
                 self.assertTrue(mx.array_equal(y, op(x), equal_nan=True))
+
+    def test_signbit(self):
+        # `signbit` implementation shortcuts to `less` on integer input.
+        # This tests the normal path with float explicitly.
+        x = mx.array([[-2.0, -0.0, 0.0], [1.0, -3.0, 4.0]])
+        self.assertTrue(mx.array_equal(mx.vmap(mx.signbit)(x), mx.signbit(x)))
 
     def test_binary(self):
         ops = [
@@ -404,6 +411,91 @@ class TestVmap(mlx_tests.MLXTestCase):
         expected = mx.addmm(mx.moveaxis(c, 2, 0), a, mx.moveaxis(b, 1, 0))
         self.assertTrue(mx.allclose(out, expected))
 
+        # addmm with only c batched
+        a = mx.random.uniform(shape=(3, 4))
+        b = mx.random.uniform(shape=(4, 2))
+        c = mx.random.uniform(shape=(5, 3, 2))
+
+        def fn(c, a, b):
+            return mx.addmm(c, a, b, alpha=2.0, beta=3.0)
+
+        expected = 3.0 * c + 2.0 * (a @ b)
+        out = mx.vmap(fn, in_axes=(0, None, None))(c, a, b)
+        self.assertEqual(out.shape, (5, 3, 2))
+        self.assertTrue(mx.allclose(out, expected))
+
+        out = mx.vmap(fn, in_axes=(1, None, None))(mx.moveaxis(c, 0, 1), a, b)
+        self.assertTrue(mx.allclose(out, expected))
+
+        out = mx.vmap(fn, in_axes=(0, None, None), out_axes=1)(c, a, b)
+        self.assertTrue(mx.allclose(out, mx.moveaxis(expected, 0, 1)))
+
+    def test_vmap_slice_update(self):
+        src = mx.arange(24, dtype=mx.float32).reshape(3, 4, 2)
+        upd = mx.array([[100.0, 200.0]])
+        start = mx.array([1, 0])
+
+        def dynamic(s, u, k):
+            return mx.slice_update(s, u, k, axes=(0, 1))
+
+        def static(s, u):
+            s = s + 0
+            s[1:2, 0:2] = u
+            return s
+
+        for ax in range(3):
+            # Batched src, unbatched update
+            s = mx.moveaxis(src, 0, ax)
+            out = mx.vmap(dynamic, in_axes=(ax, None, None))(s, upd, start)
+            expected = mx.stack([dynamic(src[i], upd, start) for i in range(3)])
+            self.assertTrue(mx.array_equal(out, expected))
+
+            out = mx.vmap(static, in_axes=(ax, None))(s, upd)
+            expected = mx.stack([static(src[i], upd) for i in range(3)])
+            self.assertTrue(mx.array_equal(out, expected))
+
+        # Batched update, unbatched src
+        u = mx.stack([upd + i for i in range(3)])
+        out = mx.vmap(dynamic, in_axes=(None, 0, None))(src[0], u, start)
+        expected = mx.stack([dynamic(src[0], u[i], start) for i in range(3)])
+        self.assertTrue(mx.array_equal(out, expected))
+
+        out = mx.vmap(static, in_axes=(None, 0))(src[0], u)
+        expected = mx.stack([static(src[0], u[i]) for i in range(3)])
+        self.assertTrue(mx.array_equal(out, expected))
+
+        # Both batched
+        out = mx.vmap(dynamic, in_axes=(0, 0, None))(src, u, start)
+        expected = mx.stack([dynamic(src[i], u[i], start) for i in range(3)])
+        self.assertTrue(mx.array_equal(out, expected))
+
+        out = mx.vmap(static, in_axes=(0, 0))(src, u)
+        expected = mx.stack([static(src[i], u[i]) for i in range(3)])
+        self.assertTrue(mx.array_equal(out, expected))
+
+    def test_vmap_divmod(self):
+        x = mx.array([[5.5, -3.25, 7.0], [-7.5, 0.5, 2.0]])
+        y = mx.array([[2.0, 1.5, -2.5], [-2.0, 4.0, 3.0]])
+
+        out = mx.vmap(mx.divmod)(x, y)
+        self.assertEqual(len(out), 2)
+        for i in range(2):
+            self.assertEqual(out[i].shape, (2, 3))
+            self.assertTrue(mx.array_equal(out[i], mx.divmod(x, y)[i]))
+
+        out = mx.vmap(mx.divmod, in_axes=(1, None))(x, y[:, 0])
+        expected = mx.divmod(x.T, y[:, 0])
+        for o, e in zip(out, expected):
+            self.assertTrue(mx.array_equal(o, e))
+
+        out = mx.vmap(mx.divmod, in_axes=(None, 1), out_axes=[1, 0])(x[:, 0], y)
+        expected = mx.divmod(x[:, 0], y.T)
+        self.assertTrue(mx.array_equal(out[0], expected[0].T))
+        self.assertTrue(mx.array_equal(out[1], expected[1]))
+
+        out = mx.vmap(lambda a, b: mx.divmod(a, b)[1])(x, y)
+        self.assertTrue(mx.array_equal(out, mx.remainder(x, y)))
+
     def test_vmap_svd(self):
         a = mx.random.uniform(shape=(3, 4, 2))
 
@@ -493,6 +585,21 @@ class TestVmap(mlx_tests.MLXTestCase):
                     a[:, i, :] @ invs[i], mx.eye(a.shape[0]), rtol=1e-4, atol=1e-5
                 )
             )
+
+    def test_vmap_tri_inverse(self):
+        mx.random.seed(42)
+        a = mx.random.normal(shape=(3, 4, 4)) + 4 * mx.eye(4)
+
+        for upper in (False, True):
+
+            def cpu_tri_inv(x):
+                return mx.linalg.tri_inv(x, upper=upper, stream=mx.cpu)
+
+            expected = cpu_tri_inv(a)
+            out = mx.vmap(cpu_tri_inv, in_axes=(0,))(a)
+            self.assertTrue(mx.allclose(out, expected, rtol=1e-4, atol=1e-5))
+            out = mx.vmap(cpu_tri_inv, in_axes=(1,))(a.swapaxes(0, 1))
+            self.assertTrue(mx.allclose(out, expected, rtol=1e-4, atol=1e-5))
 
     def test_vmap_gather(self):
         def gather(a, idx):
@@ -859,6 +966,13 @@ class TestVmap(mlx_tests.MLXTestCase):
 
         expected = mx.stack([gconv(xi, wi) for xi, wi in zip(x, w)])
         out = mx.vmap(gconv, in_axes=(0, 0))(x, w)
+        self.assertTrue(mx.allclose(expected, out))
+
+        # vmap with groups but it only maps over weights
+        x = mx.random.uniform(shape=(2, 5, 8))
+
+        expected = mx.stack([gconv(x, wi) for wi in w])
+        out = mx.vmap(gconv, in_axes=(None, 0))(x, w)
         self.assertTrue(mx.allclose(expected, out))
 
     def test_vmap_pad(self):

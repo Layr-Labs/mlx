@@ -4,6 +4,7 @@
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/lru_cache.h"
 #include "mlx/backend/gpu/copy.h"
+#include "mlx/backend/gpu/slicing.h"
 #include "mlx/fast_primitives.h"
 
 #include <nvtx3/nvtx3.hpp>
@@ -26,12 +27,13 @@ array prepare_sdpa_input(const array& x, Stream s) {
 }
 
 array prepare_sdpa_sinks(const array& sinks, Stream s) {
-  // cuDNN requires sinks to be float32.
-  if (sinks.dtype() == float32) {
+  // cuDNN requires a packed float32 sink for each head.
+  bool packed = sinks.flags().row_contiguous;
+  if (packed && sinks.dtype() == float32) {
     return sinks;
   }
   array sinks_f32(sinks.shape(), float32, nullptr, {});
-  copy_gpu(sinks, sinks_f32, CopyType::Vector, s);
+  copy_gpu(sinks, sinks_f32, packed ? CopyType::Vector : CopyType::General, s);
   auto& encoder = cu::get_command_encoder(s);
   encoder.add_temporary(sinks_f32);
   return sinks_f32;
@@ -45,8 +47,8 @@ void malloc_with_same_layout(
     o.set_data(cu::malloc_async(o.nbytes(), encoder));
     return;
   }
-  // fill_order = argsort(q.strides())
-  Shape fill_order(q.ndim());
+  // Keep the embedding axis contiguous, even when q has broadcast strides.
+  Shape fill_order(q.ndim() - 1);
   std::iota(fill_order.begin(), fill_order.end(), 0);
   std::stable_sort(
       fill_order.begin(), fill_order.end(), [&q](int idx1, int idx2) {
@@ -55,8 +57,8 @@ void malloc_with_same_layout(
         return s1 < s2;
       });
   // Generate o_strides with fill_order
-  Strides o_strides(q.ndim());
-  int64_t stride = 1;
+  Strides o_strides(q.ndim(), 1);
+  int64_t stride = o.shape(-1);
   for (int i : fill_order) {
     o_strides[i] = stride;
     stride *= o.shape(i);
@@ -69,6 +71,49 @@ void malloc_with_same_layout(
       {true, false, false});
 }
 
+constexpr int kv_cache_step = 256; // number is from mlx-lm
+
+// If |kv| is kv_cache[..., :offset, :] of a contiguous kv cache, return the
+// capacity of the cache, otherwise 0.
+int64_t kv_cache_capacity(const array& kv) {
+  if (kv.offset() != 0 || kv.shape(2) == 0 || kv.strides(2) == 0 ||
+      kv.strides(2) != kv.shape(3)) {
+    return 0;
+  }
+  int64_t T_kv = kv.strides(1) / kv.strides(2);
+  // A whole array is not a slice: its length cannot change between calls, so
+  // a graph for its exact shape is as reusable and needs no padding.
+  if (T_kv <= kv.shape(2) || kv.strides(1) != T_kv * kv.strides(2) ||
+      (kv.shape(0) > 1 && kv.strides(0) != kv.shape(1) * kv.strides(1))) {
+    return 0;
+  }
+  // The allocator rounds buffers up, so only require the cache to fit. The
+  // capacity is not always a multiple of the cache step: mlx-lm grows the
+  // cache by concatenating steps to keys[..., :offset, :].
+  if (kv.size() / kv.shape(2) * T_kv > kv.buffer_size() / kv.itemsize()) {
+    return 0;
+  }
+  return T_kv;
+}
+
+// Whether to run attention over the whole kv cache with a padding mask, so the
+// cuDNN graph is built for the cache capacity and reused as the cache grows,
+// instead of being rebuilt for every new sequence length.
+bool use_padded_kv(const array& k, const array& v, bool has_arr_mask) {
+  // cuDNN does not support the bottom right causal mask with a bias, and the
+  // mask would need padding too.
+  if (has_arr_mask) {
+    return false;
+  }
+  // Before cuDNN 9.0 the padding mask needs sequence lengths that are
+  // multiples of 64.
+  if (cudnnGetVersion() < 90000) {
+    return false;
+  }
+  int64_t T_kv = kv_cache_capacity(k);
+  return T_kv > 0 && T_kv == kv_cache_capacity(v);
+}
+
 bool use_cudnn_for_decoding(
     const array& q,
     const array& k,
@@ -77,12 +122,8 @@ bool use_cudnn_for_decoding(
   if (q.shape(2) != 1) {
     return false;
   }
-  if (has_arr_mask) {
-    return false;
-  }
   // The cuDNN SDPA is faster than vector kernel but for small sequence the
   // overhead would kill the advantage.
-  constexpr int kv_cache_step = 256; // number is from mlx-lm
   if (k.shape(2) < kv_cache_step) {
     return false;
   }
@@ -92,22 +133,11 @@ bool use_cudnn_for_decoding(
   if ((k.status() != array::evaluated) || (v.status() != array::evaluated)) {
     return false;
   }
-  // Check if k/v are slices from fixed-size kv cache.
-  auto is_slice = [](const array& kv) {
-    // Get pre-sliced sequence length from strides, and check if the buffer
-    // belongs to a contiguous kv cache.
-    int64_t T_kv = kv.strides(1) / kv.strides(2);
-    if (kv.size() / kv.shape(2) * T_kv != kv.buffer_size() / kv.itemsize()) {
-      return false;
-    }
-    // It is possible to use heuristic to check slices, but for now just make
-    // mlx-lm work.
-    return T_kv % kv_cache_step == 0;
-  };
-  return is_slice(k) && is_slice(v);
+  return use_padded_kv(k, v, has_arr_mask);
 }
 
-// Get original kv from slices, i.e. undo keys[..., :offset, :]
+// Get original kv from slices, i.e. undo keys[..., :offset, :]. The slice
+// must start at the beginning of the buffer, see |kv_cache_capacity|.
 array unslice_kv(const array& kv) {
   Shape shape = kv.shape();
   shape[2] = /* T_kv */ kv.strides(1) / kv.strides(2);
@@ -116,9 +146,19 @@ array unslice_kv(const array& kv) {
       kv,
       make_contiguous_strides(shape),
       {true, true, false},
-      /* data_size */ kv.buffer_size() / kv.itemsize(),
-      /* offset */ -kv.offset());
+      /* data_size */ kv.size() / kv.shape(2) * shape[2]);
   return copy;
+}
+
+// Get the last n keys or values, i.e. kv[..., -n:, :]
+array slice_last_kv(const array& kv, int n, Stream s) {
+  Shape start(kv.ndim(), 0);
+  start[2] = kv.shape(2) - n;
+  Shape shape = kv.shape();
+  shape[2] = n;
+  array out(std::move(shape), kv.dtype(), nullptr, {});
+  slice_gpu(kv, out, start, Shape(kv.ndim(), 1), s);
+  return out;
 }
 
 constexpr int QKV_NDIM = 4;
@@ -133,10 +173,12 @@ struct SDPACacheKey {
   std::array<int64_t, QKV_NDIM> k_strides;
   std::array<int64_t, QKV_NDIM> v_strides;
   bool do_causal;
+  int window_size;
   std::array<int, QKV_NDIM> mask_shape;
   std::array<int64_t, QKV_NDIM> mask_strides;
   bool has_sinks;
   bool output_logsumexp;
+  bool padding_mask;
 };
 
 inline BytesKey<SDPACacheKey> build_sdpa_cache_key(
@@ -145,9 +187,10 @@ inline BytesKey<SDPACacheKey> build_sdpa_cache_key(
     const array& k,
     const array& v,
     bool do_causal,
+    int window_size,
     const std::optional<array>& mask_arr,
     const std::optional<array>& sinks,
-    bool decoding = false,
+    bool padding_mask = false,
     bool output_logsumexp = false) {
   BytesKey<SDPACacheKey> cache_key;
   cache_key.pod.device_id = encoder.device().cuda_device();
@@ -159,18 +202,13 @@ inline BytesKey<SDPACacheKey> build_sdpa_cache_key(
   cache_key.pod.k_strides = vector_key<QKV_NDIM>(k.strides());
   cache_key.pod.v_strides = vector_key<QKV_NDIM>(v.strides());
   cache_key.pod.do_causal = do_causal;
+  cache_key.pod.window_size = window_size;
   cache_key.pod.has_sinks = sinks.has_value();
   cache_key.pod.output_logsumexp = output_logsumexp;
+  cache_key.pod.padding_mask = padding_mask;
   if (mask_arr) {
     cache_key.pod.mask_shape = vector_key<QKV_NDIM>(mask_arr->shape());
     cache_key.pod.mask_strides = vector_key<QKV_NDIM>(mask_arr->strides());
-  }
-  if (decoding) {
-    int64_t T_kv = k.strides(1) / k.strides(2);
-    cache_key.pod.k_shape[2] = T_kv;
-    cache_key.pod.v_shape[2] = T_kv;
-    cache_key.pod.k_strides.fill(0);
-    cache_key.pod.v_strides.fill(0);
   }
   return cache_key;
 }
@@ -205,12 +243,30 @@ enum UIDS {
   D_O,
 };
 
+// Keep the keys less than window_size away from the query. If T_q == T_kv we
+// align to the top left (the same mask) since cuDNN <= 9.9 on Hopper needs it.
+template <typename Attributes>
+void set_window(
+    Attributes& options,
+    const array& q,
+    const array& k,
+    bool do_causal,
+    int window_size) {
+  options
+      .set_diagonal_alignment(
+          q.shape(2) == k.shape(2) ? fe::DiagonalAlignment_t::TOP_LEFT
+                                   : fe::DiagonalAlignment_t::BOTTOM_RIGHT)
+      .set_diagonal_band_left_bound(window_size)
+      .set_diagonal_band_right_bound(do_causal ? 0 : window_size - 1);
+}
+
 DnnGraph build_sdpa_graph(
     cudnnHandle_t handle,
     const array& q,
     const array& k,
     const array& v,
     bool do_causal,
+    int window_size,
     const std::optional<array>& mask_arr,
     const std::optional<array>& sinks,
     const std::optional<array>& seq_len_q,
@@ -228,7 +284,9 @@ DnnGraph build_sdpa_graph(
                      .set_name("sdpa_cudnn")
                      .set_attn_scale(graph.scalar("Scale", SCALE, float32))
                      .set_generate_stats(output_logsumexp);
-  if (do_causal) {
+  if (window_size > 0) {
+    set_window(options, q, k, do_causal, window_size);
+  } else if (do_causal) {
     options.set_causal_mask_bottom_right(do_causal);
   }
   if (mask_arr) {
@@ -262,6 +320,7 @@ DnnGraph build_sdpa_backward_graph(
     const array& k,
     const array& v,
     bool do_causal,
+    int window_size,
     const std::optional<array>& mask_arr,
     const std::optional<array>& sinks,
     const array& o,
@@ -282,8 +341,17 @@ DnnGraph build_sdpa_backward_graph(
   auto options = fe::graph::SDPA_backward_attributes()
                      .set_name("sdpa_backward_cudnn")
                      .set_attn_scale(graph.scalar("Scale", SCALE, float32));
-  if (do_causal) {
-    options.set_causal_mask_bottom_right(do_causal);
+  if (window_size > 0) {
+    set_window(options, q, k, do_causal, window_size);
+  } else if (do_causal) {
+    // For pretraining, set_causal_mask (top-left mask) is ~1.8x faster than
+    // the bottom-right mask for a ~4B model (it depends on the model size: for
+    // bigger models the difference is smaller since the FFNs take more FLOPs)
+    if (q.shape(2) == k.shape(2)) {
+      options.set_causal_mask(do_causal);
+    } else {
+      options.set_causal_mask_bottom_right(do_causal);
+    }
   }
   if (mask_arr) {
     options.set_bias(graph.tensor("BIAS", BIAS, *mask_arr));
@@ -312,17 +380,21 @@ void init_cudnn_sdpa_cache() {
   sdpa_backward_cache();
 }
 
+void clear_cudnn_sdpa_cache() {
+  sdpa_cache().clear();
+  sdpa_backward_cache().clear();
+}
+
 bool supports_sdpa_cudnn(
     const array& q,
     const array& k,
     const array& v,
     bool has_arr_mask,
     bool do_causal,
+    int window_size,
+    bool output_logsumexp,
     Stream s) {
-  static bool enabled = env::get_var("MLX_CUDA_USE_CUDNN_SDPA", 1);
-  if (!enabled) {
-    return false;
-  }
+  bool enabled = config::get("MLX_CUDA_USE_CUDNN_SDPA", 1);
 
   // cuDNN SDPA requires Ampere and later.
   if (cu::device(s.device).compute_capability_major() < 8) {
@@ -339,9 +411,34 @@ bool supports_sdpa_cudnn(
     return false;
   }
 
-  // D_qk and D_v must be a multiple of 8 with maximum value 128.
-  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > 128) || (v.shape(-1) % 8 != 0) ||
-      (v.shape(-1) > 128)) {
+  if (window_size > 0) {
+    // Older cuDNN does not support sinks (before 9.13) and gives wrong
+    // gradients when T_kv % 128 != 0 (before 9.15.1).
+    if (cudnnGetVersion() < 91501) {
+      return false;
+    }
+    // cuDNN does not support a window with an array mask, or when T_q > T_kv.
+    if (has_arr_mask || q.shape(2) > k.shape(2)) {
+      return false;
+    }
+    // The vector kernel reads only the keys in the window.
+    if (q.shape(2) == 1) {
+      return false;
+    }
+  }
+
+  // Without a window, few query rows over many keys can favor the fallback.
+  int64_t rows_per_batch = int64_t(q.shape(1)) * q.shape(2);
+  int max_head_dim = 128;
+  if (q.shape(-1) == 256 && v.shape(-1) == 256 && q.shape(2) >= 128 &&
+      !has_arr_mask && !output_logsumexp &&
+      (window_size > 0 || q.size() / 256 >= 3072 ||
+       k.shape(2) <= 2 * rows_per_batch) &&
+      cudnnGetVersion() >= 91800) {
+    max_head_dim = 256;
+  }
+  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > max_head_dim) ||
+      (v.shape(-1) % 8 != 0) || (v.shape(-1) > max_head_dim)) {
     return false;
   }
 
@@ -357,6 +454,7 @@ void sdpa_cudnn(
     array& o,
     std::optional<array>& stats,
     bool do_causal,
+    int window_size,
     const std::optional<array>& mask_arr,
     const std::optional<array>& sinks,
     bool output_logsumexp,
@@ -366,11 +464,11 @@ void sdpa_cudnn(
 
   malloc_with_same_layout(encoder, o, q);
 
-  // For decoding, unslice k/v and apply padding mask.
+  // For slices of a kv cache, unslice k/v and apply padding mask.
   std::optional<array> seq_len_q;
   std::optional<array> seq_len_kv;
-  bool decoding = use_cudnn_for_decoding(q, k, v, mask_arr.has_value());
-  if (decoding) {
+  bool padding_mask = use_padded_kv(k, v, mask_arr.has_value());
+  if (padding_mask) {
     int B = q.shape(0);
     std::vector<int> seq_len_q_vec(B, q.shape(2));
     std::vector<int> seq_len_kv_vec(B, k.shape(2));
@@ -405,7 +503,16 @@ void sdpa_cudnn(
 
   // Search cache.
   auto cache_key = build_sdpa_cache_key(
-      encoder, q, k, v, do_causal, mask_arr, sinks, decoding, output_logsumexp);
+      encoder,
+      q,
+      k,
+      v,
+      do_causal,
+      window_size,
+      mask_arr,
+      sinks,
+      padding_mask,
+      output_logsumexp);
   auto it = sdpa_cache().find(cache_key);
   if (it == sdpa_cache().end()) {
     auto graph = build_sdpa_graph(
@@ -414,6 +521,7 @@ void sdpa_cudnn(
         k,
         v,
         do_causal,
+        window_size,
         mask_arr,
         sinks,
         seq_len_q,
@@ -456,6 +564,7 @@ void sdpa_backward_cudnn(
     const array& o,
     const array& stats,
     bool do_causal,
+    int window_size,
     const std::optional<array>& mask_arr,
     const std::optional<array>& sinks,
     const array& d_o,
@@ -487,8 +596,8 @@ void sdpa_backward_cudnn(
   }
 
   // Search cache.
-  auto cache_key =
-      build_sdpa_cache_key(encoder, q, k, v, do_causal, mask_arr, sinks);
+  auto cache_key = build_sdpa_cache_key(
+      encoder, q, k, v, do_causal, window_size, mask_arr, sinks);
   auto it = sdpa_backward_cache().find(cache_key);
   if (it == sdpa_backward_cache().end()) {
     auto graph = build_sdpa_backward_graph(
@@ -497,6 +606,7 @@ void sdpa_backward_cudnn(
         k,
         v,
         do_causal,
+        window_size,
         mask_arr,
         sinks,
         o,
@@ -551,19 +661,34 @@ namespace fast {
 
 namespace {
 
+// Remove the window when it keeps all the keys.
+int clip_window(const array& q, const array& k, int window_size) {
+  return window_size < std::max(q.shape(2), k.shape(2)) ? window_size : -1;
+}
+
 std::tuple<bool, std::string> has_fused_kernel(
     const array& q,
     const array& k,
     const array& v,
     bool has_arr_mask,
     bool do_causal,
+    int window_size,
     bool output_logsumexp,
     Stream s) {
   if (s.device != Device::gpu) {
     return {false, "the fused kernels require a GPU stream."};
   }
-  if (!supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal, s) &&
-      !supports_sdpa_vector(q, k, v, has_arr_mask, output_logsumexp)) {
+  if (k.shape(2) == 0) {
+    return {false, "the fused kernels require at least one key."};
+  }
+  window_size = clip_window(q, k, window_size);
+  // The vector kernel supports a window only for one query.
+  bool vector_ok =
+      supports_sdpa_vector(q, k, v, has_arr_mask, output_logsumexp) &&
+      (window_size <= 0 || q.shape(2) == 1);
+  if (!supports_sdpa_cudnn(
+          q, k, v, has_arr_mask, do_causal, window_size, output_logsumexp, s) &&
+      !vector_ok) {
     std::ostringstream msg;
     msg << "neither the cuDNN attention nor the vector attention kernel "
         << "supports this configuration; got query shape " << q.shape()
@@ -584,12 +709,13 @@ bool ScaledDotProductAttention::use_fallback(
     bool has_arr_mask,
     bool do_causal,
     bool has_sinks,
+    int window_size,
     bool is_training,
     bool output_logsumexp,
     bool force_fused,
     Stream s) {
-  auto [has_fused, reason] =
-      has_fused_kernel(q, k, v, has_arr_mask, do_causal, output_logsumexp, s);
+  auto [has_fused, reason] = has_fused_kernel(
+      q, k, v, has_arr_mask, do_causal, window_size, output_logsumexp, s);
   if (force_fused) {
     if (!has_fused) {
       std::ostringstream msg;
@@ -614,6 +740,14 @@ void ScaledDotProductAttention::eval_gpu(
 
   auto& s = stream();
 
+  if (outputs[0].size() == 0) {
+    auto& encoder = cu::get_command_encoder(s);
+    for (auto& out : outputs) {
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    }
+    return;
+  }
+
   array q = prepare_sdpa_input(inputs[0], s);
   array k = prepare_sdpa_input(inputs[1], s);
   array v = prepare_sdpa_input(inputs[2], s);
@@ -633,8 +767,17 @@ void ScaledDotProductAttention::eval_gpu(
   if (output_logsumexp_) {
     stats = outputs[1];
   }
+  int window_size = clip_window(q, k, window_size_);
 
-  if (supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal_, s)) {
+  if (supports_sdpa_cudnn(
+          q,
+          k,
+          v,
+          has_arr_mask,
+          do_causal_,
+          window_size,
+          output_logsumexp_,
+          s)) {
     if (sinks) {
       sinks = prepare_sdpa_sinks(*sinks, s);
     }
@@ -646,11 +789,17 @@ void ScaledDotProductAttention::eval_gpu(
         out,
         stats,
         do_causal_,
+        window_size,
         mask_arr,
         sinks,
         output_logsumexp_,
         s);
   } else {
+    // With one query, the window keeps the last window_size keys.
+    if (window_size > 0) {
+      k = slice_last_kv(k, window_size, s);
+      v = slice_last_kv(v, window_size, s);
+    }
     sdpa_vector(q, k, v, scale_, out, do_causal_, sinks, s);
   }
 }
@@ -671,6 +820,16 @@ void ScaledDotProductAttentionVJP::eval_gpu(
 
   auto& s = stream();
 
+  // Return 0s if q or k is empty
+  if (inputs[0].size() == 0 || inputs[1].size() == 0) {
+    array zero(0, outputs[0].dtype());
+    for (auto& out : outputs) {
+      fill_gpu(zero, out, s);
+    }
+    cu::get_command_encoder(s).add_temporary(std::move(zero));
+    return;
+  }
+
   assert(inputs.size() >= 6);
   int primals_size = inputs.size() - 3;
   bool has_arr_mask = primals_size > 3 + has_sinks_;
@@ -688,7 +847,7 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   }
   std::optional<array> sinks;
   if (has_sinks_) {
-    sinks = prepare_sdpa_sinks(inputs.back(), s);
+    sinks = prepare_sdpa_sinks(inputs[primals_size - 1], s);
   }
 
   assert(outputs.size() == 3);
@@ -704,6 +863,7 @@ void ScaledDotProductAttentionVJP::eval_gpu(
       o,
       stats,
       do_causal_,
+      clip_window(q, k, window_size_),
       mask_arr,
       sinks,
       d_o,

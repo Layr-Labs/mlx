@@ -1,7 +1,9 @@
 # Copyright © 2023 Apple Inc.
 
 import itertools
+import os
 import unittest
+import warnings
 
 import mlx.core as mx
 import mlx_tests
@@ -138,22 +140,54 @@ class TestFFT(mlx_tests.MLXTestCase):
             self.check_mx_np(mx.fft.irfft2, np.fft.irfft2, cr2, axes=(0, 1), norm=norm)
             self.check_mx_np(mx.fft.irfftn, np.fft.irfftn, cr2, axes=(0, 1), norm=norm)
 
-    def _run_ffts(self, shape, atol=1e-4, rtol=1e-4):
+    def _run_ffts(self, shape, atol=1e-4, rtol=1e-4, axis=-1):
         np.random.seed(9)
 
         r = np.random.rand(*shape).astype(np.float32)
         i = np.random.rand(*shape).astype(np.float32)
         a_np = r + 1j * i
-        self.check_mx_np(mx.fft.fft, np.fft.fft, a_np, atol=atol, rtol=rtol)
-        self.check_mx_np(mx.fft.ifft, np.fft.ifft, a_np, atol=atol, rtol=rtol)
+        kwargs = {"atol": atol, "rtol": rtol, "axis": axis}
+        self.check_mx_np(mx.fft.fft, np.fft.fft, a_np, **kwargs)
+        self.check_mx_np(mx.fft.ifft, np.fft.ifft, a_np, **kwargs)
 
-        self.check_mx_np(mx.fft.rfft, np.fft.rfft, r, atol=atol, rtol=rtol)
+        self.check_mx_np(mx.fft.rfft, np.fft.rfft, r, **kwargs)
 
-        ia_np = np.fft.rfft(r)
-        self.check_mx_np(
-            mx.fft.irfft, np.fft.irfft, ia_np, atol=atol, rtol=rtol, n=shape[-1]
-        )
-        self.check_mx_np(mx.fft.irfft, np.fft.irfft, ia_np, atol=atol, rtol=rtol)
+        ia_np = np.fft.rfft(r, axis=axis)
+        self.check_mx_np(mx.fft.irfft, np.fft.irfft, ia_np, n=shape[axis], **kwargs)
+        self.check_mx_np(mx.fft.irfft, np.fft.irfft, ia_np, **kwargs)
+
+    def test_fft_strided_axis(self):
+        # The FFT axis is not contiguous in memory
+        for n in (8, 28, 364, 2048, 4096, 17, 102):
+            atol = 1e-4 if n < 1025 else 1e-3
+            self._run_ffts((n, 5), atol=atol, axis=0)
+            self._run_ffts((2, n, 3), atol=atol, axis=1)
+
+    def test_fft_strided_layouts(self):
+        # Transposed, strided and reversed inputs
+        np.random.seed(0)
+        r = np.random.rand(34, 6, 3)
+        i = np.random.rand(34, 6, 3)
+        c = r + 1j * i
+        c = c.astype(np.complex64)
+        transposes = [
+            (2, 0, 1),
+            (1, 0, 2),
+        ]
+        for tpose in transposes:
+            for op, x in (("fft", c), ("rfft", r), ("irfft", c)):
+                with self.subTest(op=op, tpose=tpose):
+                    in_np = x.transpose(tpose)
+                    out_np = getattr(np.fft, op)(in_np, axis=1)
+                    in_mx = mx.array(x).transpose(tpose)
+                    out_mx = getattr(mx.fft, op)(in_mx, axis=1)
+                    np.testing.assert_allclose(out_np, out_mx, atol=1e-4, rtol=1e-4)
+
+        # Zero strides along the FFT axis
+        x = np.random.rand(1, 6).astype(np.complex64)
+        out_np = np.fft.fft(np.broadcast_to(x, (17, 6)), axis=0)
+        out_mx = mx.fft.fft(mx.broadcast_to(mx.array(x), (17, 6)), axis=0)
+        np.testing.assert_allclose(out_np, out_mx, atol=1e-4, rtol=1e-4)
 
     def test_fft_shared_mem(self):
         nums = np.concatenate(
@@ -200,6 +234,52 @@ class TestFFT(mlx_tests.MLXTestCase):
                         mx.allclose(output, expected, atol=atol, rtol=1e-4).item()
                     )
 
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_fft_partial_threadgroup_bounds(self):
+        # When the batch does not fill the last threadgroup, the GPU FFT must
+        # not read or write past the end of its input or output buffers.
+        # Allocating and freeing a buffer of the output size right before the
+        # FFT lets the output reuse it, with `victim` placed right behind it.
+        # Clearing the cache first keeps buffers left by earlier tests from
+        # changing that placement.
+        rng = np.random.default_rng(0)
+        cases = (
+            (mx.fft.fft, (5, 41), -1),
+            (mx.fft.ifft, (5, 41), -1),
+            (mx.fft.fft, (41, 5), 0),
+            (mx.fft.ifft, (41, 5), 0),
+        )
+        expected = np.arange(1000, 1441, dtype=np.int32)
+        for transform, shape, axis in cases:
+            with (
+                self.subTest(transform=transform.__name__, shape=shape, axis=axis),
+                mx.stream(mx.gpu),
+            ):
+                x_np = (
+                    rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+                ).astype(np.complex64)
+                x = mx.array(x_np)
+                mx.eval(x)
+                outputs = []
+                for _ in range(10):
+                    mx.clear_cache()
+                    hole = mx.zeros(shape, mx.complex64)
+                    mx.eval(hole)
+                    victim = mx.array(expected)
+                    mx.eval(victim)
+                    del hole
+                    y = transform(x, axis=axis)
+                    mx.eval(y)
+                    outputs.append(y)
+                    np.testing.assert_array_equal(np.array(victim), expected)
+                np_transform = getattr(np.fft, transform.__name__)
+                np.testing.assert_allclose(
+                    np.array(outputs[-1]),
+                    np_transform(x_np, axis=axis),
+                    atol=1e-3,
+                    rtol=1e-4,
+                )
+
     @unittest.skip("Too slow for CI but useful for local testing.")
     def test_fft_exhaustive(self):
         nums = range(2, 4097)
@@ -209,6 +289,9 @@ class TestFFT(mlx_tests.MLXTestCase):
                 atol = 1e-4 if num < 1025 else 1e-3
                 self._run_ffts((batch_size, num), atol=atol)
 
+    @unittest.skipIf(
+        mx.cuda.is_available() and "CI" in os.environ, "not enough RAM in CI"
+    )
     def test_fft_big_powers_of_two(self):
         # TODO: improve precision on big powers of two on GPU
         for k in range(12, 17):
@@ -277,6 +360,47 @@ class TestFFT(mlx_tests.MLXTestCase):
         out_np = np.abs(np.fft.fft(np.tile(np.reshape(np.array(b_np), (1, 4)), (4, 1))))
         np.testing.assert_allclose(out_mx, out_np, atol=1e-5, rtol=1e-5)
 
+    def test_fftn_size_one_axes(self):
+        shapes = [(4, 1, 8), (1, 8), (8, 1), (1, 1, 8), (2, 1, 3, 1), (1, 1, 1)]
+        for shape in shapes:
+            r = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) + 1
+            c = r + 1j * r
+            for axes in [tuple(range(len(shape))), tuple(reversed(range(len(shape))))]:
+                sizes = tuple(shape[axis] for axis in axes)
+                for op in ["fftn", "ifftn", "rfftn", "irfftn"]:
+                    with self.subTest(shape=shape, axes=axes, op=op):
+                        x = r if op == "rfftn" else c
+                        if op == "irfftn":
+                            x = np.fft.rfftn(r, axes=axes)
+                        self.check_mx_np(
+                            getattr(mx.fft, op),
+                            getattr(np.fft, op),
+                            x,
+                            axes=axes,
+                            s=sizes,
+                        )
+
+    def test_fftn_many_axes(self):
+        # Each step of a 4+ axis transform needs its own temporary.
+        for shape in [(8, 6, 10, 12), (4, 6, 8, 5, 6), (3, 4, 5, 4, 3, 4)]:
+            r = np.random.randn(*shape).astype(np.float32)
+            c = r + 1j * np.random.randn(*shape).astype(np.float32)
+            for op in ["fftn", "ifftn", "rfftn", "irfftn"]:
+                with self.subTest(shape=shape, op=op):
+                    x = r if op == "rfftn" else c
+                    kwargs = {"axes": tuple(range(len(shape)))}
+                    if op == "irfftn":
+                        x = np.fft.rfftn(r)
+                        kwargs["s"] = shape
+                    self.check_mx_np(
+                        getattr(mx.fft, op),
+                        getattr(np.fft, op),
+                        x,
+                        atol=1e-4,
+                        rtol=1e-5,
+                        **kwargs,
+                    )
+
     def test_fft_into_ifft(self):
         n_fft = 8193
         mx.random.seed(0)
@@ -289,12 +413,120 @@ class TestFFT(mlx_tests.MLXTestCase):
         r_np = np.fft.ifft(segment, n=n_fft)
         self.assertTrue(np.allclose(r, r_np, atol=1e-5, rtol=1e-5))
 
+    def test_irfft_edge_bins(self):
+        np.random.seed(0)
+
+        for n in (364, 365, 34, 17, 94, 47):
+            for batch in (1, 3):
+                with self.subTest(n=n, batch=batch):
+                    shape = (batch, n // 2 + 1)
+                    r = np.random.rand(*shape)
+                    i = np.random.rand(*shape)
+                    a_np = r + 1j * i
+                    a_np = a_np.astype(np.complex64)
+                    self.check_mx_np(mx.fft.irfft, np.fft.irfft, a_np, n=n)
+
+    def test_irfft_batching(self):
+        np.random.seed(0)
+
+        batch = 4
+        for n in (32, 17, 94, 47):
+            with self.subTest(n=n, batch=batch):
+                shape = (batch, n // 2 + 1)
+                r = np.random.rand(*shape)
+                i = np.random.rand(*shape)
+                a_np = r + 1j * i
+                a_np[1, :] *= 1e-4  # Weaken one signal
+                a_np[2, :] *= 0
+                a_np = a_np.astype(np.complex64)
+                self.check_mx_np(mx.fft.irfft, np.fft.irfft, a_np[1:2, :], n=n)
+
+                out_np = np.fft.irfft(a_np, n=n)
+                a_mx = mx.array(a_np)
+                out_mx = mx.fft.irfft(a_mx, n=n)
+                np.testing.assert_allclose(out_np, out_mx, atol=1e-5, rtol=1e-6)
+                np.testing.assert_allclose(
+                    out_np[1:2, :], out_mx[1:2, :], atol=1e-5, rtol=1e-6
+                )
+
     def test_fft_throws(self):
         x = mx.array(3.0)
         with self.assertRaises(ValueError):
             mx.fft.irfftn(x)
         with self.assertRaises(ValueError):
             mx.fft.fft(mx.array([1.0]), norm="invalid")
+
+    def test_hfft(self):
+        # Test NumPy parity for all norms
+        for norm in ["backward", "ortho", "forward"]:
+            r = np.random.rand(100).astype(np.float32)
+            i = np.random.rand(100).astype(np.float32)
+            a_np = r + 1j * i
+            self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, norm=norm)
+
+            # Check truncation
+            self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=80, norm=norm)
+            self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=120, norm=norm)
+
+        # Check length and axis behaviour
+        r = np.random.rand(4, 8).astype(np.float32)
+        i = np.random.rand(4, 8).astype(np.float32)
+        a_np = r + 1j * i
+
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, axis=0)
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, axis=1)
+
+        # Odd and even n
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=7)
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=8)
+
+        # Check zero padding behaviour
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=19)
+
+        # Check the output shape
+        out = mx.fft.hfft(mx.array(a_np), n=7)
+        self.assertEqual(out.shape, (4, 7))
+
+        out = mx.fft.hfft(mx.array(a_np), n=8)
+        self.assertEqual(out.shape, (4, 8))
+
+        # Check that the output is real
+        out = mx.fft.hfft(mx.array(a_np))
+        self.assertEqual(out.dtype, mx.float32)
+
+    def test_ihfft(self):
+        # Check round trip (real x -> ihfft -> hfft) across all norms
+        for norm in ["backward", "ortho", "forward"]:
+            x = np.random.rand(4, 8).astype(np.float32)
+            spectrum = np.fft.ihfft(x, norm=norm).astype(np.complex64)
+            x_mx = mx.array(x)
+            x_ihfft = mx.fft.ihfft(x_mx, norm=norm)
+            x_hfft = mx.fft.hfft(x_ihfft, norm=norm)
+            self.assertTrue(np.allclose(x, x_hfft, atol=1e-5, rtol=1e-5))
+            self.assertTrue(np.allclose(spectrum, x_ihfft, atol=1e-5, rtol=1e-5))
+
+        # Check axis behaviour for ihfft
+        x = np.random.rand(4, 8).astype(np.float32)
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, axis=0)
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, axis=1)
+
+        # Check odd and even n for ihfft
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, n=7)
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, n=8)
+
+        # Check zero padding behaviour for ihfft
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, n=19)
+
+        # Check the output shape for ihfft
+        out = mx.fft.ihfft(mx.array(x), n=7)
+        self.assertEqual(out.shape, (4, 4))
+
+        out = mx.fft.ihfft(mx.array(x), n=8)
+        self.assertEqual(out.shape, (4, 5))
+
+        # Check that the output is complex
+        out = mx.fft.ihfft(mx.array(x))
+        self.assertEqual(out.dtype, mx.complex64)
 
     def test_fftfreq(self):
         for n, d in [(1, 1.0), (4, 0.5), (5, 0.25), (8, -0.5), (6, 1.0)]:
@@ -317,6 +549,12 @@ class TestFFT(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.fft.fftfreq(4, d=0.0)
 
+        # Test dtype argument
+        out = mx.fft.fftfreq(8, d=1.0, dtype=mx.float16)
+        expected = np.fft.fftfreq(8, d=1.0).astype(np.float16)
+        self.assertEqual(out.dtype, mx.float16)
+        np.testing.assert_allclose(out, expected, atol=0.0, rtol=0.0)
+
     def test_rfftfreq(self):
         for n, d in [(1, 1.0), (4, 0.5), (5, 0.25), (8, -0.5), (6, 1.0)]:
             out = mx.fft.rfftfreq(n, d=d)
@@ -337,6 +575,12 @@ class TestFFT(mlx_tests.MLXTestCase):
 
         with self.assertRaises(ValueError):
             mx.fft.rfftfreq(4, d=0.0)
+
+        # Test dtype argument
+        out = mx.fft.rfftfreq(7, d=0.3, dtype=mx.float16)
+        expected = np.fft.rfftfreq(7, d=0.3).astype(np.float16)
+        self.assertEqual(out.dtype, mx.float16)
+        np.testing.assert_allclose(out, expected, atol=0.0, rtol=0.0)
 
     def test_fftshift(self):
         # Test 1D arrays
@@ -520,6 +764,19 @@ class TestFFT(mlx_tests.MLXTestCase):
             self.assertEqual(tuple(out.shape), tuple(expected.shape))
             np.testing.assert_allclose(out, expected, atol=1e-5, rtol=1e-5)
 
+        # Check that the hfft JVP preserves odd output lengths
+        a = mx.array(np.random.rand(3) + 1j * np.random.rand(3))
+        t = mx.array(np.random.rand(3) + 1j * np.random.rand(3))
+        for norm in ["backward", "forward"]:
+
+            def f(x):
+                return mx.fft.hfft(x, n=5, norm=norm)
+
+            primal, tangent = mx.jvp(f, [a], [t])
+            self.assertEqual(primal[0].shape, (5,))
+            self.assertEqual(tangent[0].shape, (5,))
+            np.testing.assert_allclose(tangent[0], f(t), atol=1e-5, rtol=1e-5)
+
     @unittest.skipIf(not has_torch, "requires PyTorch")
     def test_stft(self):
         def check(x_np, win_np, n_fft, hop, win_len, center, pad_mode, norm, one):
@@ -536,18 +793,20 @@ class TestFFT(mlx_tests.MLXTestCase):
                 norm=norm,
                 onesided=one,
             )
-            z_pt = torch.stft(
-                torch.tensor(x_np),
-                n_fft=n_fft,
-                hop_length=hop,
-                win_length=win_len,
-                window=win_pt,
-                center=center,
-                pad_mode="replicate" if pad_mode == "edge" else pad_mode,
-                normalized=(norm == "ortho"),
-                onesided=one,
-                return_complex=True,
-            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                z_pt = torch.stft(
+                    torch.tensor(x_np),
+                    n_fft=n_fft,
+                    hop_length=hop,
+                    win_length=win_len,
+                    window=win_pt,
+                    center=center,
+                    pad_mode="replicate" if pad_mode == "edge" else pad_mode,
+                    normalized=(norm == "ortho"),
+                    onesided=one,
+                    return_complex=True,
+                )
             np.testing.assert_allclose(
                 np.array(z_mx), z_pt.numpy(), atol=1e-4, rtol=1e-4
             )
@@ -589,16 +848,18 @@ class TestFFT(mlx_tests.MLXTestCase):
                 onesided=one,
                 length=length,
             )
-            y_pt = torch.istft(
-                torch.tensor(np.array(z)),
-                n_fft=n_fft,
-                hop_length=hop,
-                window=win_pt,
-                center=center,
-                normalized=(norm == "ortho"),
-                onesided=one,
-                length=length,
-            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                y_pt = torch.istft(
+                    torch.tensor(np.array(z)),
+                    n_fft=n_fft,
+                    hop_length=hop,
+                    window=win_pt,
+                    center=center,
+                    normalized=(norm == "ortho"),
+                    onesided=one,
+                    length=length,
+                )
             np.testing.assert_allclose(
                 np.array(y_mx), y_pt.numpy(), atol=1e-4, rtol=1e-4
             )

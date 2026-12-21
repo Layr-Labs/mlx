@@ -3,9 +3,15 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <sstream>
 
 #include <fmt/format.h>
+
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <IOKit/IOKitLib.h>
+#endif
 
 #define NS_PRIVATE_IMPLEMENTATION
 #define CA_PRIVATE_IMPLEMENTATION
@@ -22,8 +28,16 @@
 
 namespace std {
 
-// Required for putting the pointer in unordered_set.
-template <class T>
+// Required for putting the pointer in set.
+template <typename T>
+struct less<NS::SharedPtr<T>> {
+  bool operator()(const NS::SharedPtr<T>& lhs, const NS::SharedPtr<T>& rhs)
+      const {
+    return std::less<T*>{}(lhs.get(), rhs.get());
+  }
+};
+
+template <typename T>
 struct hash<NS::SharedPtr<T>> {
   size_t operator()(const NS::SharedPtr<T>& p) const {
     return std::hash<T*>{}(p.get());
@@ -38,31 +52,42 @@ namespace {
 
 constexpr const char* default_mtllib_path = METAL_PATH;
 
+const std::string& metal_gpu_arch() {
+  static std::string gpu_arch_ = []() {
+    if (const char* str = std::getenv("MLX_METAL_GPU_ARCH")) {
+      return str;
+    } else {
+      return "";
+    }
+  }();
+  return gpu_arch_;
+}
+
 void set_compile_options(
     MTL::CompileOptions* mtl_options,
-    const CompileOptions& compile_options) {
+    const fast::CompileOptions& compile_options) {
   if (__builtin_available(macOS 15, iOS 18, tvOS 18, visionOS 2, *)) {
     switch (compile_options.math_mode) {
-      case MathMode::Safe:
+      case fast::MathMode::Safe:
         mtl_options->setMathMode(MTL::MathModeSafe);
         break;
-      case MathMode::Relaxed:
+      case fast::MathMode::Relaxed:
         mtl_options->setMathMode(MTL::MathModeRelaxed);
         break;
-      case MathMode::Fast:
+      case fast::MathMode::Fast:
         mtl_options->setMathMode(MTL::MathModeFast);
         break;
       default:
         throw std::invalid_argument("[metal::Device] Invalid math mode.");
     }
   } else {
-    if (compile_options.math_mode == MathMode::Relaxed) {
+    if (compile_options.math_mode == fast::MathMode::Relaxed) {
       throw std::runtime_error(
           "[metal::Device] Metal math mode `relaxed` requires macOS 15, "
           "iOS 18, tvOS 18, or visionOS 2.");
     }
     mtl_options->setFastMathEnabled(
-        compile_options.math_mode == MathMode::Fast);
+        compile_options.math_mode == fast::MathMode::Fast);
   }
 }
 
@@ -424,11 +449,23 @@ CommandEncoder::CommandEncoder(
   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
   debug_set_stream_queue_label(queue_.get(), index);
   buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+  if (!buffer_) {
+    throw std::runtime_error(
+        "[metal::CommandEncoder] Unable to make a command buffer.");
+  }
 }
 
 CommandEncoder::~CommandEncoder() {
   exiting_ = true;
-  synchronize();
+  try {
+    synchronize();
+  } catch (...) {
+    // No next buffer is needed here, so still run the encoded work.
+    if (!encoder_ && buffer_) {
+      buffer_->commit();
+      buffer_->waitUntilCompleted();
+    }
+  }
   auto pool = new_scoped_memory_pool();
   buffer_.reset();
   queue_.reset();
@@ -452,6 +489,12 @@ void CommandEncoder::set_input_array(
   if (all_inputs_.insert(a.buffer().ptr())) {
     buffer_sizes_ += a.data_size();
   }
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
+  if (a.data_shared_ptr()->is_owned()) {
+    registered_data_ptrs_.push_back(a.buffer().raw_ptr());
+  }
+#endif
+
   auto r_buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
   next_inputs_.insert(r_buf);
   needs_barrier_ = needs_barrier_ | prev_outputs_.contains(r_buf);
@@ -470,6 +513,11 @@ void CommandEncoder::set_output_array(
 
 void CommandEncoder::register_output_array(const array& a) {
   all_outputs_.insert(a.buffer().ptr());
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
+  if (a.data_shared_ptr()->is_owned()) {
+    registered_data_ptrs_.push_back(a.buffer().raw_ptr());
+  }
+#endif
 
   auto buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
   if (concurrent_) {
@@ -542,6 +590,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   if (!encoder_) {
     return;
   }
+  wait_in_flight_ = wait_in_flight_ || wait_in_flight;
 
   // Remove temporaries from inputs and outputs.
   for (auto& t : temporaries_) {
@@ -549,27 +598,41 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     all_inputs_.erase(t.buffer().ptr());
   }
 
-  // Keep references to the fences we waited on and put them in the completion
-  // handler so they are not prematurely released.
-  std::unordered_set<NS::SharedPtr<MTL::Fence>> waiting_on;
+  struct Done {
+    NS::SharedPtr<MTL::Fence> fence;
+    std::vector<array> temporaries;
+    BufferSet all_outputs;
+    // Fences waited on, kept until completion so they are not released early.
+    SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
+  };
+  // Allocate before encoding, so a retry can redo the work.
+  auto done = std::make_shared<Done>();
+  buffer_->addCompletedHandler([this, done](MTL::CommandBuffer*) {
+    std::lock_guard lk(outputs_mtx_);
+    for (auto& o : done->all_outputs) {
+      if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
+        if (it->second == done->fence) {
+          prev_ce_outputs_.erase(it);
+        }
+      }
+    }
+  });
   {
     std::lock_guard lk(outputs_mtx_);
+    // A failed earlier attempt may have mapped outputs to fence_ already.
     for (auto& in : all_inputs_) {
-      if (auto it = prev_ce_outputs_.find(in); it != prev_ce_outputs_.end()) {
-        // If we've already waited on a fence, don't wait on it again.
-        if (waiting_on.find(it->second) == waiting_on.end()) {
-          encoder_->waitForFence(it->second.get());
-          waiting_on.insert(it->second);
-        }
+      if (auto it = prev_ce_outputs_.find(in);
+          it != prev_ce_outputs_.end() && it->second != fence_) {
+        done->waiting_on.insert(it->second);
       }
     }
     // A spin wait must start after all earlier encoders, as it might block
     // earlier operations to be finished.
     // See https://github.com/ml-explore/mlx/pull/4689
-    if (wait_in_flight || wait_all_pending_) {
+    if (wait_in_flight_ || wait_all_pending_) {
       for (auto& [_, fence] : prev_ce_outputs_) {
-        if (waiting_on.insert(fence).second) {
-          encoder_->waitForFence(fence.get());
+        if (fence != fence_) {
+          done->waiting_on.insert(fence);
         }
       }
     }
@@ -578,26 +641,17 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     }
   }
 
+  for (auto& fence : done->waiting_on) {
+    encoder_->waitForFence(fence.get());
+  }
   encoder_->updateFence(fence_.get());
-  buffer_->addCompletedHandler([this,
-                                fence = std::move(fence_),
-                                temporaries = std::move(temporaries_),
-                                all_outputs = std::vector<const void*>(
-                                    all_outputs_.begin(), all_outputs_.end()),
-                                waiting_on = std::move(waiting_on)](
-                                   MTL::CommandBuffer*) mutable {
-    std::lock_guard lk(outputs_mtx_);
-    for (auto& o : all_outputs) {
-      if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
-        if (it->second == fence) {
-          prev_ce_outputs_.erase(it);
-        }
-      }
-    }
-  });
+  done->fence = std::move(fence_);
+  done->temporaries = std::move(temporaries_);
+  done->all_outputs.swap(all_outputs_);
 
   encoder_->endEncoding();
   encoder_.reset();
+  wait_in_flight_ = false;
   needs_barrier_ = false;
   wait_all_pending_ = false;
   concurrent_ = false;
@@ -608,18 +662,24 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   concurrent_outputs_.clear();
   all_inputs_.clear();
   all_outputs_.clear();
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
+  registered_data_ptrs_.clear();
+#endif
 }
 
 void CommandEncoder::signal_event(Event event, uint64_t value) {
   end_encoding();
-  buffer_->encodeSignalEvent(event.cast<EventImpl>().mtl_event(), value);
+  // The command buffer does not retain the event, so hold it before encoding.
+  auto* mtl_event = event.cast<EventImpl>().mtl_event();
   signal_events_.push_back({std::move(event), value});
+  buffer_->encodeSignalEvent(mtl_event, value);
 }
 
 void CommandEncoder::wait_event(Event event, uint64_t value) {
   end_encoding();
-  buffer_->encodeWait(event.cast<EventImpl>().mtl_event(), value);
+  auto* mtl_event = event.cast<EventImpl>().mtl_event();
   wait_events_.push_back(std::move(event));
+  buffer_->encodeWait(mtl_event, value);
 }
 
 namespace {
@@ -653,9 +713,9 @@ int thread_qmm_steel_tile() {
 std::tuple<int, int> Device::get_max_ops_mb_per_buffer() const {
   return std::make_tuple(
       thread_max_ops_per_buffer > 0 ? thread_max_ops_per_buffer
-                                    : max_ops_per_buffer_,
+                                    : env::max_ops_per_buffer(max_ops_per_buffer_),
       thread_max_mb_per_buffer > 0 ? thread_max_mb_per_buffer
-                                   : max_mb_per_buffer_);
+                                   : env::max_mb_per_buffer(max_mb_per_buffer_));
 }
 
 bool CommandEncoder::needs_commit() const {
@@ -667,49 +727,65 @@ void CommandEncoder::commit(std::function<void()> completion) {
   // Metal locks a command buffer's residency at commit time, so attach any
   // sets created since the last commit first.
   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
-  buffer_->addCompletedHandler(
-      [&error_ = error_,
-       wait_events = std::move(wait_events_),
-       signal_events = std::move(signal_events_),
-       retained = std::move(retained_),
-       completion = std::move(completion)](MTL::CommandBuffer* cbuf) mutable {
-        if (completion) {
-          completion();
-        }
-        // The buffer finished: release what its primitives kept alive.
-        retained.clear();
-        // If any of the waited event has error in it, poison the encoder.
-        for (auto& event : wait_events) {
-          if (error_.store_if_valid(event.load_error())) {
-            break;
-          }
-        }
-        // Set error only when no error happended before, to preserve the
-        // earliest error.
-        bool has_error = error_.valid();
-        if (!has_error && cbuf->status() == MTL::CommandBufferStatusError) {
-          error_.set_message(
-              std::make_shared<std::string>(fmt::format(
-                  "[METAL] Command buffer execution failed: {}.",
-                  cbuf->error()->localizedDescription()->utf8String())));
-          has_error = true;
-        }
-        // Poison all the signaled events when error happened.
-        if (has_error) {
-          for (auto& [event, value] : signal_events) {
-            event.set_error(error_);
-          }
-        }
-        // Metal won't signal the events for us on error, manually signal them
-        // to avoid infinite waiting.
-        if (cbuf->status() == MTL::CommandBufferStatusError) {
-          for (auto& [event, value] : signal_events) {
-            event.cast<EventImpl>().signal(value);
-          }
-        }
-      });
+  // Make the next buffer first, so buffer_ never points at a committed one.
+  auto next = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+  if (!next) {
+    throw std::runtime_error(
+        "[metal::CommandEncoder] Unable to make a command buffer.");
+  }
+  struct Done {
+    Error* error;
+    std::vector<std::shared_ptr<void>> retained;
+    std::vector<Event> wait_events;
+    std::vector<std::tuple<Event, uint64_t>> signal_events;
+    std::function<void()> completion;
+  };
+  // Allocate before the events move, so a failure keeps them alive. With only
+  // done captured, std::function keeps the handler inline.
+  auto done = std::make_shared<Done>(&error_);
+  buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
+    auto& [error, retained, wait_events, signal_events, completion] = *done;
+    auto& error_ = *error;
+    if (completion) {
+      completion();
+    }
+    retained.clear();
+    // If any of the waited event has error in it, poison the encoder.
+    for (auto& event : wait_events) {
+      if (error_.store_if_valid(event.load_error())) {
+        break;
+      }
+    }
+    // Set error only when no error happended before, to preserve the
+    // earliest error.
+    bool has_error = error_.valid();
+    if (!has_error && cbuf->status() == MTL::CommandBufferStatusError) {
+      error_.set_message(
+          std::make_shared<std::string>(fmt::format(
+              "[METAL] Command buffer execution failed: {}.",
+              cbuf->error()->localizedDescription()->utf8String())));
+      has_error = true;
+    }
+    // Poison all the signaled events when error happened.
+    if (has_error) {
+      for (auto& [event, value] : signal_events) {
+        event.set_error(error_);
+      }
+    }
+    // Metal won't signal the events for us on error, manually signal them
+    // to avoid infinite waiting.
+    if (cbuf->status() == MTL::CommandBufferStatusError) {
+      for (auto& [event, value] : signal_events) {
+        event.cast<EventImpl>().signal(value);
+      }
+    }
+  });
+  done->wait_events = std::move(wait_events_);
+  done->signal_events = std::move(signal_events_);
+  done->completion = std::move(completion);
+  done->retained = std::move(retained_);
   buffer_->commit();
-  buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+  buffer_ = std::move(next);
   buffer_ops_ = 0;
   buffer_sizes_ = 0;
   // The moved-from vector is valid but unspecified: reset it explicitly.
@@ -729,6 +805,44 @@ void CommandEncoder::synchronize() {
   }
 }
 
+#ifndef NDEBUG
+void CommandEncoder::verify_graph(
+    const char* primitive_name,
+    const std::vector<array>& inputs,
+    const std::vector<array>& outputs) {
+  if (exiting_) {
+    return;
+  }
+  if (allocator::allocator().has_invalid_memory(registered_data_ptrs_)) {
+    throw std::runtime_error(
+        fmt::format(
+            "There are invalid memory registered when calling {}::eval_gpu, "
+            "which is a bug that corrupts the graph, and usually caused by "
+            "temporary arrays not registered with \"add_temporary\" method.",
+            primitive_name));
+  }
+  for (const auto& temp : temporaries_) {
+    auto pred = [&temp](auto& arr) {
+      return arr.data_shared_ptr() == temp.data_shared_ptr();
+    };
+    if (std::find_if(inputs.begin(), inputs.end(), pred) != inputs.end()) {
+      throw std::runtime_error(
+          fmt::format(
+              "An input of array is registered as temporary when calling "
+              "{}::eval_gpu, which is a bug that corrupts the graph.",
+              primitive_name));
+    }
+    if (std::find_if(outputs.begin(), outputs.end(), pred) != outputs.end()) {
+      throw std::runtime_error(
+          fmt::format(
+              "A output of array is registered as temporary when calling "
+              "{}::eval_gpu, which is a bug that corrupts the graph.",
+              primitive_name));
+    }
+  }
+}
+#endif
+
 MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
   if (!encoder_) {
     error_.check();
@@ -743,7 +857,8 @@ Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
   auto pool = new_scoped_memory_pool();
   default_library_ = NS::TransferPtr(load_default_library(device_.get()));
 
-  std::string expert_qmm_env = env::get_var("MLX_GATHER_QMM_EXPERT_SLICES", "");
+  const char* expert_option = std::getenv("MLX_GATHER_QMM_EXPERT_SLICES");
+  std::string expert_qmm_env = expert_option ? expert_option : "";
   std::transform(
       expert_qmm_env.begin(),
       expert_qmm_env.end(),
@@ -789,7 +904,7 @@ Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
       gemma4_expert_qmm_aot_available_ = false;
     }
   }
-  arch_ = env::metal_gpu_arch();
+  arch_ = metal_gpu_arch();
   if (arch_.empty()) {
     arch_ = std::string(device_->architecture()->name()->utf8String());
   }
@@ -825,8 +940,6 @@ Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
       max_mb_per_buffer_ = 40;
       break;
   }
-  max_ops_per_buffer_ = env::max_ops_per_buffer(max_ops_per_buffer_);
-  max_mb_per_buffer_ = env::max_mb_per_buffer(max_mb_per_buffer_);
 }
 
 Device::~Device() = default;
@@ -853,7 +966,7 @@ MTL::Library* Device::get_library(
 
 NS::SharedPtr<MTL::Library> Device::build_library_(
     const std::string& source_string,
-    const CompileOptions& compile_options) {
+    const fast::CompileOptions& compile_options) {
   auto pool = new_scoped_memory_pool();
 
   auto ns_code =
@@ -1002,7 +1115,7 @@ NS::SharedPtr<MTL::ComputePipelineState> Device::get_kernel_(
 
 MTL::Library* Device::get_library(
     const std::string& name,
-    const CompileOptions& compile_options,
+    const fast::CompileOptions& compile_options,
     const std::function<std::string(void)>& builder) {
   {
     std::shared_lock rlock(library_mtx_);
@@ -1014,6 +1127,12 @@ MTL::Library* Device::get_library(
   std::unique_lock wlock(library_mtx_);
   if (auto it = library_map_.find(name); it != library_map_.end()) {
     return it->second.get();
+  }
+
+  if (!config::get("MLX_METAL_RUNTIME_COMPILE", 1)) {
+    throw std::runtime_error(
+        "[metal::Device] Library " + name +
+        " is not loaded and runtime compilation is disabled.");
   }
 
   auto mtl_lib = build_library_(builder(), compile_options);
@@ -1171,6 +1290,38 @@ bool is_nax_available() {
   static bool is_nax_available_ = _check_nax();
   return is_nax_available_;
 #endif
+}
+
+int gpu_core_count() {
+  static int count = []() {
+    int count = 0;
+#if TARGET_OS_OSX
+    io_iterator_t it;
+    if (IOServiceGetMatchingServices(
+            kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &it) !=
+        KERN_SUCCESS) {
+      return count;
+    }
+    while (io_object_t entry = IOIteratorNext(it)) {
+      CFTypeRef prop = IORegistryEntryCreateCFProperty(
+          entry, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+      if (prop) {
+        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+          CFNumberGetValue(
+              static_cast<CFNumberRef>(prop), kCFNumberIntType, &count);
+        }
+        CFRelease(prop);
+      }
+      IOObjectRelease(entry);
+      if (count > 0) {
+        break;
+      }
+    }
+    IOObjectRelease(it);
+#endif // TARGET_OS_OSX
+    return count;
+  }();
+  return count;
 }
 
 } // namespace mlx::core::metal

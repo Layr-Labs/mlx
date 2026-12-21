@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <charconv>
 #include <type_traits>
 
 #include "mlx/array.h"
@@ -18,6 +20,31 @@ MTL::Size get_block_dims(int dim0, int dim1, int dim2, int pow2 = 10);
 MTL::Size get_2d_grid_dims(const Shape& shape, const Strides& strides);
 MTL::Size
 get_2d_grid_dims(const Shape& shape, const Strides& strides, size_t divisor);
+
+// Metal silently truncates a grid dimension past UINT32_MAX threads, so a
+// launch of n_groups threadgroups along x is split into several dispatches
+// that each fit. bind(first_group) is called before every dispatch to set
+// whatever that slice needs, such as buffer offsets or a starting index. The
+// slice size is kept a multiple of 16 groups so buffer offsets stay aligned.
+// grid_y and grid_z are passed through unchanged to every dispatch.
+template <typename F>
+void dispatch_threadgroups_in_slices(
+    metal::CommandEncoder& compute_encoder,
+    int64_t n_groups,
+    size_t group_size,
+    F&& bind,
+    size_t grid_y = 1,
+    size_t grid_z = 1) {
+  const int64_t max_groups =
+      static_cast<int64_t>(UINT32_MAX / group_size) & ~int64_t(15);
+  const MTL::Size group_dims(group_size, 1, 1);
+  for (int64_t start = 0; start < n_groups; start += max_groups) {
+    const int64_t groups = std::min(max_groups, n_groups - start);
+    bind(start);
+    compute_encoder.dispatch_threads(
+        MTL::Size(groups * group_size, grid_y, grid_z), group_dims);
+  }
+}
 
 inline NS::String* make_string(std::ostringstream& os) {
   std::string string = os.str();
@@ -50,23 +77,26 @@ constexpr bool is_numeric_except_char = std::is_arithmetic_v<T> &&
     !std::is_same_v<T, char> && !std::is_same_v<T, signed char> &&
     !std::is_same_v<T, unsigned char> && !std::is_same_v<T, wchar_t>;
 
-template <typename T>
-void concatenate(std::string& acc, T first) {
-  if constexpr (is_numeric_except_char<T>) {
-    acc += std::to_string(first);
-  } else {
-    acc += first;
-  }
-}
-
 template <typename T, typename... Args>
-void concatenate(std::string& acc, T first, Args... args) {
+inline void concatenate(std::string& acc, T first, Args&&... args) {
   if constexpr (is_numeric_except_char<T>) {
-    acc += std::to_string(first);
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+      if (first > -10000 && first < 100000) {
+        char buf[8];
+        auto res = std::to_chars(buf, buf + sizeof(buf), first);
+        acc.append(buf, res.ptr - buf);
+      } else {
+        acc += std::to_string(first);
+      }
+    } else {
+      acc += std::to_string(first);
+    }
   } else {
     acc += first;
   }
-  concatenate(acc, args...);
+  if constexpr (sizeof...(Args) > 0) {
+    concatenate(acc, std::forward<Args>(args)...);
+  }
 }
 
 inline int get_work_per_thread(Dtype dtype) {

@@ -59,6 +59,8 @@ struct ibv_wc {
   ibv_wc_status status;
   uint32_t vendor_err;
   uint32_t byte_len;
+  uint32_t qp_num{};
+  int opcode{};
 };
 
 constexpr int IBV_WR_SEND = 0;

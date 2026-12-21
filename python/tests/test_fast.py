@@ -1,8 +1,13 @@
-# Copyright © 2023-2024 Apple Inc.
+# Copyright © 2023-2026 Apple Inc.
 
 import math
 import os
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
+from pathlib import Path
 
 import mlx.core as mx
 import mlx_tests
@@ -491,6 +496,49 @@ class TestFast(mlx_tests.MLXTestCase):
 
     def test_rms_norm_grad(self):
         eps = 1e-5
+        tolerances = {mx.float32: 1e-5, mx.float16: 1e-2, mx.bfloat16: 8e-2}
+        cases = [
+            ((8, 100, 32), 1),
+            ((8, 100, 256), 1),
+            ((8192, 1024), 1),
+            ((16384, 512), 1),
+            ((3, 1025), 1),
+            ((3, 1024), 2),
+            ((2, 2, 8192), 1),
+        ]
+
+        def check_vjp(fast, ref, primals, cotangent, tol):
+            out, grads = mx.vjp(fast, primals, [cotangent])
+            ref_out, ref_grads = mx.vjp(ref, primals, [cotangent])
+            for name, a, b in zip(("y", "dx", "dw"), out + grads, ref_out + ref_grads):
+                atol = tol * mx.abs(b).mean().item() if name == "dw" else tol
+                with self.subTest(output=name):
+                    self.assertEqualArray(a, b, atol=atol, rtol=tol)
+
+        for dtype, tol in tolerances.items():
+            for shape, w_stride in cases:
+                with self.subTest(dtype=dtype, shape=shape, w_stride=w_stride):
+                    D = shape[-1]
+                    x = mx.random.uniform(shape=shape).astype(dtype)
+                    w = mx.random.uniform(shape=(D * w_stride,)).astype(dtype)
+                    w = w[::w_stride]
+                    g = mx.random.uniform(shape=shape).astype(dtype)
+                    ones = mx.ones((D,), dtype)
+                    mx.eval(x, w, g, ones)
+                    check_vjp(
+                        lambda x, w: mx.fast.rms_norm(x, w, eps),
+                        lambda x, w: rms_norm(x, w, eps),
+                        [x, w],
+                        g,
+                        tol,
+                    )
+                    check_vjp(
+                        lambda x: mx.fast.rms_norm(x, None, eps),
+                        lambda x: rms_norm(x, ones, eps),
+                        [x],
+                        g,
+                        tol,
+                    )
 
         def f1(x, w, y):
             return (rms_norm(x, w, eps) * y).sum()
@@ -498,35 +546,10 @@ class TestFast(mlx_tests.MLXTestCase):
         def f2(x, w, y):
             return (mx.fast.rms_norm(x, w, eps) * y).sum()
 
-        def f3(x, y):
-            return (rms_norm(x, mx.ones((x.shape[-1],)), eps) * y).sum()
-
-        def f4(x, y):
-            return (mx.fast.rms_norm(x, None, eps) * y).sum()
-
-        for D in [32, 256]:
-            x = mx.random.uniform(shape=(8, 100, D))
-            w = mx.random.uniform(shape=(D,))
-            y = mx.random.uniform(shape=(8, 100, D))
-            gx1, gw1 = mx.grad(f1, argnums=(0, 1))(x, w, y)
-            gx2, gw2 = mx.grad(f2, argnums=(0, 1))(x, w, y)
-            self.assertLess(mx.abs(gx1 - gx2).max(), 1e-5)
-            self.assertLess(mx.abs(gw1 - gw2).max() / mx.abs(gw1).mean(), 1e-5)
-            gx1 = mx.grad(f3, argnums=(0,))(x, y)
-            gx2 = mx.grad(f4, argnums=(0,))(x, y)
-            self.assertLess(mx.abs(gx1 - gx2).max(), 1e-5)
-
         D = 8192
         x = mx.random.uniform(shape=(2, 2, D))
         w = mx.random.uniform(shape=(D,))
         y = mx.random.uniform(shape=(2, 2, D))
-        gx1, gw1 = mx.grad(f1, argnums=(0, 1))(x, w, y)
-        gx2, gw2 = mx.grad(f2, argnums=(0, 1))(x, w, y)
-        self.assertLess(mx.abs(gx1 - gx2).max(), 1e-5)
-        self.assertLess(mx.abs(gw1 - gw2).max() / mx.abs(gw1).mean(), 1e-5)
-        gx1 = mx.grad(f3, argnums=(0,))(x, y)
-        gx2 = mx.grad(f4, argnums=(0,))(x, y)
-        self.assertLess(mx.abs(gx1 - gx2).max(), 1e-5)
 
         def gf(f):
             def inner(x, w, y):
@@ -539,6 +562,45 @@ class TestFast(mlx_tests.MLXTestCase):
         gx2, gw2 = mx.grad(gf(f2), argnums=(0, 1))(x, w, y)
         self.assertLess(mx.abs(gx1 - gx2).max(), 1e-5)
         self.assertLess(mx.abs(gw1 - gw2).max() / mx.abs(gw1).mean(), 1e-5)
+
+    def test_rms_norm_grad_shapeless(self):
+        eps = 1e-5
+
+        def loss_with_w(x, w):
+            return mx.fast.rms_norm(x, w, eps).sum()
+
+        def ref_with_w(x, w):
+            return rms_norm(x, w, eps).sum()
+
+        cgrad_w = mx.compile(mx.grad(loss_with_w, argnums=(0, 1)), shapeless=True)
+        rgrad_w = mx.grad(ref_with_w, argnums=(0, 1))
+        for shape in [(4, 64), (7, 64), (1, 64), (3, 129), (2, 4099)]:
+            D = shape[-1]
+            x = mx.random.normal(shape=shape)
+            w = mx.random.normal(shape=(D,))
+            mx.eval(x, w)
+            gx, gw = cgrad_w(x, w)
+            rx, rw = rgrad_w(x, w)
+            self.assertEqual(gx.shape, x.shape)
+            self.assertEqual(gw.shape, w.shape)
+            self.assertTrue(mx.allclose(gx, rx, atol=1e-5, rtol=1e-5))
+            self.assertTrue(mx.allclose(gw, rw, atol=1e-4, rtol=1e-4))
+
+        def loss_no_w(x):
+            return mx.fast.rms_norm(x, None, eps).sum()
+
+        def ref_no_w(x):
+            return rms_norm(x, mx.ones((x.shape[-1],), dtype=x.dtype), eps).sum()
+
+        cgrad_no_w = mx.compile(mx.grad(loss_no_w), shapeless=True)
+        rgrad_no_w = mx.grad(ref_no_w)
+        for shape in [(2, 3, 64), (5, 2, 64), (3, 4, 128)]:
+            x = mx.random.normal(shape=shape)
+            mx.eval(x)
+            gx = cgrad_no_w(x)
+            rx = rgrad_no_w(x)
+            self.assertEqual(gx.shape, x.shape)
+            self.assertTrue(mx.allclose(gx, rx, atol=1e-5, rtol=1e-5))
 
     def test_cross_entropy(self):
         def cross_entropy_ref(logits, targets):
@@ -611,6 +673,22 @@ class TestFast(mlx_tests.MLXTestCase):
         g2 = mx.grad(f4, argnums=0)(logits, targets)
         self.assertEqual(g2.shape, logits.shape)
         self.assertLess(mx.abs(g1 - g2).max().item(), 1e-6)
+
+    @unittest.skipIf(not mx.is_available(mx.gpu), "No GPU available")
+    def test_cross_entropy_grad_non_contiguous(self):
+        B, L, V = 32, 129, 8192
+        logits = mx.random.normal(shape=(B, L, V)).astype(mx.bfloat16)
+        targets = mx.random.randint(0, V, shape=(B, L))
+
+        def f_sliced(x):
+            return mx.fast.cross_entropy(x[:, :-1], targets[:, 1:]).sum()
+
+        def f_contiguous(x):
+            return mx.fast.cross_entropy(mx.contiguous(x[:, :-1]), targets[:, 1:]).sum()
+
+        expected = mx.grad(f_contiguous)(logits)
+        g = mx.grad(f_sliced)(logits)
+        self.assertTrue(mx.array_equal(g, expected))
 
     def test_layer_norm_dim_check(self):
         with self.assertRaises(ValueError):
@@ -717,8 +795,47 @@ class TestFast(mlx_tests.MLXTestCase):
         self.assertLess(mx.abs(rx - rx_fast).max(), 1e-4)
 
     def test_layer_norm_grad(self):
-        D = 32
         eps = 1e-5
+        tolerances = {mx.float32: 5e-5, mx.float16: 1e-2, mx.bfloat16: 8e-2}
+        shapes = [
+            (8, 100, 32),
+            (3, 33),
+            (3, 36),
+            (3, 128),
+            (3, 1024),
+            (3, 1025),
+            (3, 4096),
+            (8, 100, 8192),
+        ]
+        for dtype, tol in tolerances.items():
+            for shape in shapes:
+                with self.subTest(dtype=dtype, shape=shape):
+                    D = shape[-1]
+                    x = mx.random.uniform(shape=shape).astype(dtype)
+                    w = mx.random.uniform(shape=(D,)).astype(dtype)
+                    b = mx.random.uniform(shape=(D,)).astype(dtype)
+                    g = mx.random.uniform(shape=shape).astype(dtype)
+                    mx.eval(x, w, b, g)
+                    out, grads = mx.vjp(
+                        lambda x, w, b: mx.fast.layer_norm(x, w, b, eps),
+                        [x, w, b],
+                        [g],
+                    )
+                    ref_out, ref_grads = mx.vjp(
+                        lambda x, w, b: layer_norm(x, w, b, eps),
+                        [x, w, b],
+                        [g],
+                    )
+                    for name, a, r in zip(
+                        ("y", "dx", "dw", "db"), out + grads, ref_out + ref_grads
+                    ):
+                        atol = (
+                            tol * mx.abs(r).mean().item()
+                            if name in ("dw", "db")
+                            else tol
+                        )
+                        with self.subTest(output=name):
+                            self.assertEqualArray(a, r, atol=atol, rtol=tol)
 
         def f1(x, w, b, y):
             return (layer_norm(x, w, b, eps) * y).sum()
@@ -726,28 +843,11 @@ class TestFast(mlx_tests.MLXTestCase):
         def f2(x, w, b, y):
             return (mx.fast.layer_norm(x, w, b, eps) * y).sum()
 
-        x = mx.random.uniform(shape=(8, 100, D))
-        w = mx.random.uniform(shape=(D,))
-        b = mx.random.uniform(shape=(D,))
-        y = mx.random.uniform(shape=(8, 100, D))
-
-        gx1, gw1, gb1 = mx.grad(f1, argnums=(0, 1, 2))(x, w, b, y)
-        gx2, gw2, gb2 = mx.grad(f2, argnums=(0, 1, 2))(x, w, b, y)
-        self.assertLess(mx.abs(gx1 - gx2).max(), 1e-5)
-        self.assertLess(mx.abs(gw1 - gw2).max() / mx.abs(gw1).mean(), 1e-5)
-        self.assertLess(mx.abs(gb1 - gb2).max() / mx.abs(gb1).mean(), 1e-5)
-
         D = 8192
         x = mx.random.uniform(shape=(8, 100, D))
         w = mx.random.uniform(shape=(D,))
         b = mx.random.uniform(shape=(D,))
         y = mx.random.uniform(shape=(8, 100, D))
-
-        gx1, gw1, gb1 = mx.grad(f1, argnums=(0, 1, 2))(x, w, b, y)
-        gx2, gw2, gb2 = mx.grad(f2, argnums=(0, 1, 2))(x, w, b, y)
-        self.assertLess(mx.abs(gx1 - gx2).max(), 5e-5)
-        self.assertLess(mx.abs(gw1 - gw2).max() / mx.abs(gw1).mean(), 5e-5)
-        self.assertLess(mx.abs(gb1 - gb2).max() / mx.abs(gb1).mean(), 5e-5)
 
         def gf(f):
             def inner(x, w, b, y):
@@ -836,6 +936,79 @@ class TestFast(mlx_tests.MLXTestCase):
         gw2, gb2 = mx.grad(f2)((w, b), x)
         self.assertLess(mx.abs(gw1 - gw2).max() / mx.abs(gw1).mean(), 1e-5)
         self.assertLess(mx.abs(gb1 - gb2).max() / mx.abs(gb1).mean(), 1e-5)
+
+    def test_layer_norm_grad_shapeless(self):
+        eps = 1e-5
+
+        def loss_wb(x, w, b):
+            return mx.fast.layer_norm(x, w, b, eps).sum()
+
+        def ref_wb(x, w, b):
+            return layer_norm(x, w, b, eps).sum()
+
+        cgrad_wb = mx.compile(mx.grad(loss_wb, argnums=(0, 1, 2)), shapeless=True)
+        rgrad_wb = mx.grad(ref_wb, argnums=(0, 1, 2))
+        for shape in [(4, 64), (7, 64), (1, 64), (2, 128), (2, 8196)]:
+            D = shape[-1]
+            x = mx.random.normal(shape=shape)
+            w = mx.random.normal(shape=(D,))
+            b = mx.random.normal(shape=(D,))
+            mx.eval(x, w, b)
+            gx, gw, gb = cgrad_wb(x, w, b)
+            rx, rw, rb = rgrad_wb(x, w, b)
+            self.assertEqual(gx.shape, x.shape)
+            self.assertEqual(gw.shape, w.shape)
+            self.assertEqual(gb.shape, b.shape)
+            self.assertTrue(mx.allclose(gx, rx, atol=1e-4, rtol=1e-4))
+            self.assertTrue(mx.allclose(gw, rw, atol=1e-4, rtol=1e-4))
+            self.assertTrue(mx.allclose(gb, rb, atol=1e-4, rtol=1e-4))
+
+        cgrad_w = mx.compile(
+            mx.grad(
+                lambda x, w: mx.fast.layer_norm(x, w, None, eps).sum(),
+                argnums=(0, 1),
+            ),
+            shapeless=True,
+        )
+        rgrad_w = mx.grad(
+            lambda x, w: layer_norm(x, w, None, eps).sum(), argnums=(0, 1)
+        )
+        cgrad_b = mx.compile(
+            mx.grad(
+                lambda x, b: mx.fast.layer_norm(x, None, b, eps).sum(),
+                argnums=(0, 1),
+            ),
+            shapeless=True,
+        )
+        rgrad_b = mx.grad(
+            lambda x, b: layer_norm(x, None, b, eps).sum(), argnums=(0, 1)
+        )
+        cgrad_none = mx.compile(
+            mx.grad(lambda x: mx.fast.layer_norm(x, None, None, eps).sum()),
+            shapeless=True,
+        )
+        rgrad_none = mx.grad(lambda x: layer_norm(x, None, None, eps).sum())
+
+        for shape in [(2, 4, 32), (5, 3, 64)]:
+            D = shape[-1]
+            x = mx.random.normal(shape=shape)
+            w = mx.random.normal(shape=(D,))
+            b = mx.random.normal(shape=(D,))
+            mx.eval(x, w, b)
+
+            gx, gw = cgrad_w(x, w)
+            rx, rw = rgrad_w(x, w)
+            self.assertTrue(mx.allclose(gx, rx, atol=1e-4, rtol=1e-4))
+            self.assertTrue(mx.allclose(gw, rw, atol=1e-4, rtol=1e-4))
+
+            gx, gb = cgrad_b(x, b)
+            rx, rb = rgrad_b(x, b)
+            self.assertTrue(mx.allclose(gx, rx, atol=1e-4, rtol=1e-4))
+            self.assertTrue(mx.allclose(gb, rb, atol=1e-4, rtol=1e-4))
+
+            gx = cgrad_none(x)
+            rx = rgrad_none(x)
+            self.assertTrue(mx.allclose(gx, rx, atol=1e-4, rtol=1e-4))
 
     def test_fast_transforms(self):
         x = mx.random.uniform(shape=(2, 2, 8))
@@ -1162,7 +1335,7 @@ class TestFast(mlx_tests.MLXTestCase):
         self.assertTrue(mx.array_equal(out_b, a + 100.0))
 
     @unittest.skipIf(not mx.cuda.is_available(), "CUDA is not available")
-    def test_cuda_kernel_same_name_different_source(self):
+    def test_custom_kernel_cuda_same_name_different_source(self):
         # The CUDA module cache was keyed on the kernel name alone, so the
         # second kernel here silently ran the first one's code. Metal had the
         # same bug, fixed in #3833.
@@ -1189,6 +1362,74 @@ class TestFast(mlx_tests.MLXTestCase):
         mx.eval(out_a, out_b)
         self.assertTrue(mx.array_equal(out_a, a * 2.0))
         self.assertTrue(mx.array_equal(out_b, a + 100.0))
+
+    @unittest.skipIf(not mx.cuda.is_available(), "CUDA is not available")
+    def test_custom_kernel_cuda_disk_cache(self):
+        code = textwrap.dedent(
+            r"""
+            import sys
+            import mlx.core as mx
+
+            def check_kernel(name="disk_cache", factor=1):
+                kernel = mx.fast.cuda_kernel(
+                    name=name, input_names=["inp"], output_names=["out"],
+                    header='#include "' + sys.argv[1] + '"\n',
+                    source=("auto i = threadIdx.x; "
+                            f"out[i] = inp[i] * CACHE_VALUE * {factor};"),
+                )
+                a = mx.array(list(range(32)), dtype=mx.float32)
+                out = kernel(
+                    inputs=[a], output_shapes=[a.shape], output_dtypes=[a.dtype],
+                    grid=(32, 1, 1), threadgroup=(32, 1, 1), stream=mx.gpu,
+                )[0]
+                assert out.tolist() == [i * 2.0 * factor for i in range(32)]
+            """
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "cache_value.h"
+            header.write_text("#define CACHE_VALUE 2.0f\n")
+            cache = root / "ptx_\U0001f4be"
+            env = dict(
+                os.environ,
+                MLX_PTX_CACHE_DIR=str(cache),
+                MLX_CUDA_CACHE_CUSTOM_KERNELS="1",
+            )
+
+            def command(call="check_kernel()"):
+                return [sys.executable, "-c", code + call, header.as_posix()]
+
+            # Each disk-cache check starts with an empty in-memory JIT cache.
+            def run(call="check_kernel()"):
+                result = subprocess.run(
+                    command(call),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            run(
+                textwrap.dedent(
+                    """
+                    with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=0):
+                        check_kernel("no_cache")
+                    with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=1):
+                        check_kernel()
+                    """
+                )
+            )
+            files = list(cache.rglob("custom_kernel*.ptx"))
+            self.assertEqual(len(files), 1)
+
+            # The same kernel name with a different source gets its own entry.
+            run("check_kernel(factor=2)")
+            self.assertEqual(len(list(cache.rglob("custom_kernel*.ptx"))), 2)
+
+            # A cache hit must work without compiling the external header again.
+            header.write_text("#error Cache entry was not reused\n")
+            run()
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_custom_metal_kernel_math_mode(self):
@@ -1302,6 +1543,111 @@ class TestFast(mlx_tests.MLXTestCase):
         )
         mx.eval(out)
         self.assertEqual(out.tolist(), [-1, -1, -1, -1])
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_custom_kernel_template_args_one_object(self):
+        # An int 1 and a bool true template argument give the same kernel name
+        # but a different signature, which sizeof(S) exposes. Calling them in
+        # alternation on one kernel object must run the right source each time.
+        kernel = mx.fast.metal_kernel(
+            name="template_args",
+            input_names=["inp"],
+            output_names=["out"],
+            source="""
+                uint elem = thread_position_in_grid.x;
+                out[elem] = inp[elem] * S + sizeof(S);
+            """,
+        )
+
+        a = mx.arange(32, dtype=mx.float32)
+        cases = [(3, a * 3 + 4), (1, a + 4), (True, a + 1)]
+        for _ in range(2):
+            for s, expected in cases:
+                (out,) = kernel(
+                    inputs=[a],
+                    template=[("S", s)],
+                    grid=(a.size, 1, 1),
+                    threadgroup=(a.size, 1, 1),
+                    output_shapes=[a.shape],
+                    output_dtypes=[a.dtype],
+                    stream=mx.gpu,
+                )
+                self.assertTrue(mx.array_equal(out, expected))
+
+    @unittest.skipIf(not mx.is_available(mx.gpu), "No GPU available")
+    def test_custom_kernel_template_names(self):
+        custom_kernel = (
+            mx.fast.metal_kernel if mx.metal.is_available() else mx.fast.cuda_kernel
+        )
+        kernel = custom_kernel(
+            name="template_names",
+            input_names=["x"],
+            output_names=["out"],
+            source="out[0] = x[0] * A - B;",
+        )
+        x = mx.ones((1,), dtype=mx.float32)
+
+        def run(template):
+            (out,) = kernel(
+                inputs=[x],
+                template=template,
+                grid=(1, 1, 1),
+                threadgroup=(1, 1, 1),
+                output_shapes=[x.shape],
+                output_dtypes=[x.dtype],
+                stream=mx.gpu,
+            )
+            return out.item()
+
+        self.assertEqual(run([("A", 2), ("B", 1)]), 1.0)
+        self.assertEqual(run([("B", 2), ("A", 1)]), -1.0)
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_custom_function_metal_kernel_vmap_jvp(self):
+        kernel = mx.fast.metal_kernel(
+            name="double_it",
+            input_names=["inp"],
+            output_names=["out"],
+            source="out[thread_position_in_grid.x] = "
+            + "inp[thread_position_in_grid.x] * 2.0f;",
+        )
+
+        def body(a):
+            (o,) = kernel(
+                inputs=[a],
+                grid=(a.size, 1, 1),
+                threadgroup=(a.size, 1, 1),
+                output_shapes=[a.shape],
+                output_dtypes=[a.dtype],
+            )
+            return o
+
+        @mx.custom_function
+        def f(a):
+            return body(a)
+
+        @f.vjp
+        def f_vjp(primals, cotangent, output):
+            return body(cotangent)
+
+        @f.jvp
+        def f_jvp(primals, tangents):
+            return body(tangents)
+
+        @f.vmap
+        def f_vmap(inputs, axes):
+            return body(inputs), axes
+
+        x = mx.ones((8,))
+        grad_out = mx.grad(lambda a: mx.sum(f(a)))(x)
+        self.assertTrue(mx.allclose(grad_out, mx.full((8,), 2.0)))
+
+        _, jvp_out = mx.jvp(f, [x], [x])
+        self.assertTrue(mx.allclose(jvp_out[0], mx.full((8,), 2.0)))
+
+        vmap_out = mx.vmap(f)(mx.ones((4, 8)))
+        self.assertEqual(vmap_out.shape, (4, 8))
+        self.assertTrue(mx.allclose(vmap_out, mx.full((4, 8), 2.0)))
 
 
 if __name__ == "__main__":

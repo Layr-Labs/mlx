@@ -4,6 +4,10 @@
 
 #include "doctest/doctest.h"
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 #include "mlx/mlx.h"
 #include "mlx/scheduler.h"
 
@@ -100,6 +104,53 @@ TEST_CASE("test new stream in threads") {
   for (auto& t : threads) {
     t.join();
   }
+}
+
+TEST_CASE("test graph built in another thread evaluates on this thread") {
+  if (!metal::is_available()) {
+    return;
+  }
+  auto s = new_thread_unsafe_stream(default_device());
+  // Reach the scheduler from this thread first. The core treats the first
+  // thread that does so as the main thread, and clear_streams() on that
+  // thread also drops the thread unsafe streams.
+  eval(ones({1}, float32, s));
+  std::vector<array> outs;
+  std::thread t([&] {
+    random::seed(0);
+    auto x = ones({4, 5}, float32, s);
+    auto evaluated = ones({4, 5}, float32, s);
+    eval(evaluated);
+    auto ct = ones({4, 5}, float32, s);
+    outs.push_back(fft::rfft(x, 8, 1, fft::FFTNorm::Backward, s));
+    outs.push_back(random::categorical(x, -1, 2, std::nullopt, s));
+    auto grads = vjp(
+                     [&](const std::vector<array>& in) {
+                       return std::vector<array>{fast::layer_norm(
+                           in[0], std::nullopt, std::nullopt, 1e-5, s)};
+                     },
+                     {x},
+                     {ct})
+                     .second;
+    outs.insert(outs.end(), grads.begin(), grads.end());
+    grads = vjp(
+                [&](const std::vector<array>& in) {
+                  return std::vector<array>{multiply(in[0], in[1], s)};
+                },
+                {evaluated, x},
+                {ct})
+                .second;
+    outs.insert(outs.end(), grads.begin(), grads.end());
+    auto vg = value_and_grad([&](const std::vector<array>& in) {
+      return std::vector<array>{sum(multiply(in[0], in[0], s), false, s)};
+    })({evaluated});
+    outs.insert(outs.end(), vg.first.begin(), vg.first.end());
+    outs.insert(outs.end(), vg.second.begin(), vg.second.end());
+    clear_streams();
+  });
+  t.join();
+
+  CHECK_NOTHROW(eval(outs));
 }
 
 TEST_CASE("test thread unsafe stream") {
@@ -281,6 +332,40 @@ TEST_CASE("test scheduler races") {
   eval(a, y);
 }
 
+TEST_CASE("test eval reads the task count while cpu tasks complete") {
+  auto s = new_stream(Device::cpu);
+  auto y = zeros({100}, s);
+  for (int i = 0; i < 1000; ++i) {
+    y = exp(y, s);
+  }
+  eval(y);
+  CHECK_EQ(y.size(), 100);
+}
+
+TEST_CASE("test wait for capacity blocks until a task completes") {
+  auto s = default_stream(default_device());
+  synchronize(s);
+  std::vector<std::unique_ptr<scheduler::ActiveTask>> tasks;
+  for (int i = 0; i < 11; ++i) {
+    tasks.push_back(std::make_unique<scheduler::ActiveTask>(s));
+  }
+  std::atomic<bool> returned{false};
+  std::thread waiter([&returned] {
+    scheduler::wait_for_capacity({});
+    returned = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK_FALSE(returned);
+  tasks.pop_back();
+  waiter.join();
+  CHECK(returned);
+}
+
+TEST_CASE("test wait for capacity returns when under the limit") {
+  synchronize(default_stream(default_device()));
+  scheduler::wait_for_capacity({});
+}
+
 // The fence orders work between two streams. Check that the consumer sees the
 // producer result for every combination of producer and consumer device.
 TEST_CASE("test cross stream fence ordering") {
@@ -311,10 +396,16 @@ TEST_CASE("test async_eval does not throw a stored stream error") {
   // A failed CPU task stores its error in the stream. Wait for the task
   // without synchronize, so the error is still stored when async_eval runs.
   auto s = new_stream(Device::cpu);
-  scheduler::enqueue(s, []() { throw std::runtime_error("task failed"); });
+  auto release = std::make_shared<std::promise<void>>();
+  auto can_throw = release->get_future().share();
+  scheduler::enqueue(s, [can_throw]() {
+    can_throw.wait();
+    throw std::runtime_error("task failed");
+  });
   auto done = std::make_shared<std::promise<void>>();
   auto finished = done->get_future();
   scheduler::enqueue(s, [done]() { done->set_value(); });
+  release->set_value();
   finished.wait();
 
   auto x = add(array(1.0f), array(2.0f), s);

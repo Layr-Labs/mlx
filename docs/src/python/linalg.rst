@@ -11,10 +11,13 @@ Linear Algebra
     inv
     tri_inv
     norm
+    vector_norm
+    matrix_norm
     cholesky
     cholesky_inv
     cross
     det
+    diagonal
     qr
     svd
     eigvals
@@ -27,3 +30,4 @@ Linear Algebra
     slogdet
     solve
     solve_triangular
+    trace

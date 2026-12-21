@@ -176,6 +176,7 @@ class TestDtypes(mlx_tests.MLXTestCase):
             float(np.finfo(np.float32).smallest_normal),
         )
         self.assertEqual(mx.finfo(mx.float32).dtype, mx.float32)
+        self.assertEqual(mx.finfo(mx.array(1.0, dtype=mx.float16)).dtype, mx.float16)
 
         self.assertEqual(mx.finfo(mx.float16).min, np.finfo(np.float16).min)
         self.assertEqual(mx.finfo(mx.float16).max, np.finfo(np.float16).max)
@@ -209,6 +210,10 @@ class TestDtypes(mlx_tests.MLXTestCase):
         self.assertEqual(mx.iinfo(mx.uint32).max, np.iinfo(np.uint32).max)
         self.assertEqual(mx.iinfo(mx.int8).dtype, mx.int8)
 
+        for t in [mx.int8, mx.uint16, mx.int32, mx.uint64]:
+            self.assertEqual(mx.iinfo(t).bits, t.size * 8)
+        self.assertEqual(mx.iinfo(mx.array(1, dtype=mx.int16)).dtype, mx.int16)
+
     def test_result_type(self):
         self.assertEqual(mx.result_type(mx.int8, mx.int16), mx.int16)
         self.assertEqual(mx.result_type(mx.float32, mx.float64), mx.float64)
@@ -223,6 +228,71 @@ class TestDtypes(mlx_tests.MLXTestCase):
         )
         with self.assertRaises(ValueError):
             mx.result_type()
+        with self.assertRaises(TypeError):
+            mx.result_type(mx.int32, "invalid")
+
+        # Python scalar promotion in arbitrary positions.
+        self.assertEqual(mx.result_type(mx.bool_, True), mx.bool_)
+        self.assertEqual(mx.result_type(True, mx.bool_), mx.bool_)
+        self.assertEqual(mx.result_type(mx.bool_, 1), mx.int32)
+        self.assertEqual(mx.result_type(1, mx.bool_), mx.int32)
+        self.assertEqual(mx.result_type(mx.bool_, 1.0), mx.float32)
+        self.assertEqual(mx.result_type(1.0, mx.bool_), mx.float32)
+        self.assertEqual(mx.result_type(mx.bool_, 1j), mx.complex64)
+        self.assertEqual(mx.result_type(1j, mx.bool_), mx.complex64)
+
+        self.assertEqual(mx.result_type(mx.int32, True), mx.int32)
+        self.assertEqual(mx.result_type(mx.int32, 1), mx.int32)
+        self.assertEqual(mx.result_type(1, mx.int32), mx.int32)
+        self.assertEqual(mx.result_type(mx.int32, 1.0), mx.float32)
+        self.assertEqual(mx.result_type(1.0, mx.int32), mx.float32)
+        self.assertEqual(mx.result_type(mx.int32, 1j), mx.complex64)
+
+        for dt in (
+            mx.uint8,
+            mx.uint16,
+            mx.uint32,
+            mx.uint64,
+            mx.int8,
+            mx.int16,
+            mx.int32,
+            mx.int64,
+        ):
+            self.assertEqual(mx.result_type(dt, True), dt)
+            self.assertEqual(mx.result_type(dt, 1), dt)
+            self.assertEqual(mx.result_type(1, dt), dt)
+            self.assertEqual(mx.result_type(dt, dt, 1), dt)
+            self.assertEqual(mx.result_type(dt, 1.0), mx.float32)
+            self.assertEqual(mx.result_type(dt, 1j), mx.complex64)
+
+        # Scalar-only inputs.
+        self.assertEqual(mx.result_type(True), mx.bool_)
+        self.assertEqual(mx.result_type(1), mx.int32)
+        self.assertEqual(mx.result_type(1.0), mx.float32)
+        self.assertEqual(mx.result_type(1j), mx.complex64)
+        self.assertEqual(mx.result_type(True, 1), mx.int32)
+        self.assertEqual(mx.result_type(1, 2.0), mx.float32)
+        self.assertEqual(mx.result_type(2.0, 1), mx.float32)
+
+        self.assertEqual(mx.result_type(mx.float16, 1), mx.float16)
+        self.assertEqual(mx.result_type(mx.float16, 1.0), mx.float16)
+        self.assertEqual(mx.result_type(1.0, mx.float16), mx.float16)
+        self.assertEqual(mx.result_type(mx.float16, 1j), mx.complex64)
+
+        self.assertEqual(mx.result_type(mx.float32, 1.0), mx.float32)
+        self.assertEqual(mx.result_type(mx.float32, 1j), mx.complex64)
+
+        self.assertEqual(mx.result_type(mx.complex64, True), mx.complex64)
+        self.assertEqual(mx.result_type(mx.complex64, 1), mx.complex64)
+        self.assertEqual(mx.result_type(mx.complex64, 1.0), mx.complex64)
+        self.assertEqual(mx.result_type(mx.complex64, 1j), mx.complex64)
+
+        # Multiple scalars and arrays/dtypes combined.
+        self.assertEqual(mx.result_type(True, mx.int8, 1.0), mx.float32)
+        self.assertEqual(
+            mx.result_type(1, mx.array([1.0], dtype=mx.float16), 1j), mx.complex64
+        )
+        self.assertEqual(mx.result_type(mx.array([True]), True, 1), mx.int32)
 
     def test_can_cast(self):
         self.assertTrue(mx.can_cast(mx.int8, mx.int16))
@@ -1134,6 +1204,13 @@ class TestArray(mlx_tests.MLXTestCase):
             y = pickle.loads(pickle.dumps(x))
             self.assertEqualArray(y, x)
 
+        # float64 is CPU only
+        with mx.stream(mx.cpu):
+            x = mx.array([0.1, 0.2], dtype=mx.float64)
+            y = pickle.loads(pickle.dumps(x))
+            self.assertEqualArray(y, x)
+            self.assertEqual(y.tolist(), x.tolist())
+
     def test_array_copy(self):
         dtypes = [
             mx.int8,
@@ -1669,6 +1746,53 @@ class TestArray(mlx_tests.MLXTestCase):
         a[:, None, 0] = mx.ones((2,))
         a[:, None, 0] = mx.ones((1, 2))
 
+    def test_setitem_scalar_and_array_index(self):
+        # Ints next to arrays are advanced indices, as in NumPy
+        a1 = np.array([0, 2])
+        a2 = np.array([[1], [3]])
+        cases = [
+            (1, slice(0, 2), a1),
+            (-1, slice(None), a2),
+            (slice(0, 2), a1, slice(None), 1),
+            (slice(0, 2), 1, None, a2),
+            (a2, slice(None), 1, None),
+            (None, a1, slice(None), -2),
+            (a1, slice(None, None, 2), 1),
+            (1, slice(None, None, -1), a1, 2),
+            (a1, slice(1, None), a2),
+            (a1, slice(0, 2), 0, slice(None)),
+            (1, slice(None), a1, slice(1, 3)),
+            (a1, slice(None), a2, slice(None)),
+            (1, a1, slice(None)),
+            (slice(None), 1, a1),
+            (a1, 1, slice(None, None, 2)),
+            (a1, None, slice(None)),
+            (slice(0, 2), a1, None),
+            (np.int64(1), slice(None), a1),
+        ]
+        base = np.arange(4 * 5 * 6 * 7, dtype=np.float32).reshape(4, 5, 6, 7)
+        for idx_np in cases:
+            idx_mx = tuple(
+                mx.array(i) if isinstance(i, np.ndarray) else i for i in idx_np
+            )
+            with self.subTest(idx=idx_np):
+                expected = base[idx_np]
+                self.assertTrue(np.array_equal(mx.array(base)[idx_mx], expected))
+
+                val = np.arange(expected.size, dtype=np.float32) + 1000
+                val = val.reshape(expected.shape)
+
+                a_np = base.copy()
+                a_np[idx_np] = val
+                a_mx = mx.array(base)
+                a_mx[idx_mx] = mx.array(val)
+                self.assertTrue(np.array_equal(a_mx, a_np))
+
+                a_np = base.copy()
+                a_np[idx_np] += val
+                a_mx = mx.array(base).at[idx_mx].add(mx.array(val))
+                self.assertTrue(np.array_equal(a_mx, a_np))
+
     def test_array_at(self):
         a = mx.array(1)
         with self.assertRaises(ValueError):
@@ -1753,6 +1877,32 @@ class TestArray(mlx_tests.MLXTestCase):
         expected = [4.0, 3.0, 2.0, 1.0]
         self.assertEqual(mx.zeros(4).at[idx[::-1]].add(upd).tolist(), expected)
         self.assertEqual(mx.zeros(4).at[idx].add(upd[::-1]).tolist(), expected)
+
+    def test_array_at_add_rows_half(self):
+        idx = mx.array([0, 2, 2, 5, -1, 0])
+        for dtype, atol in ((mx.float16, 1e-2), (mx.bfloat16, 1e-1)):
+            # Rows of part of a block, of several loop steps, of odd width, and
+            # updates that are offset by one element or reversed.
+            upds = [mx.random.normal((6, w)).astype(dtype) for w in (64, 66, 1026, 7)]
+            flat = mx.random.normal((6 * 64 + 1,)).astype(dtype)
+            upds += [flat[1:].reshape(6, 64), upds[0][::-1]]
+            for upd in upds:
+                a = mx.random.normal((8, upd.shape[1])).astype(dtype)
+                out = a.at[idx].add(upd).astype(mx.float32)
+                expected = a.astype(mx.float32).at[idx].add(upd.astype(mx.float32))
+                self.assertTrue(mx.allclose(out, expected, atol=atol))
+
+            # Many blocks add to the same rows (2-D uint32 indices), and a wide
+            # row is split over blocks. The sums of ones are exact.
+            ones_idx = mx.array([0, 3] * 128, mx.uint32).reshape(16, 16)
+            out = mx.zeros((4, 130), dtype)
+            out = out.at[ones_idx].add(mx.ones((16, 16, 130), dtype))
+            expected = mx.array([[128], [0], [0], [128]], dtype)
+            self.assertTrue(mx.array_equal(out, mx.broadcast_to(expected, out.shape)))
+            out = mx.zeros((2, 64, 1024), dtype)
+            out = out.at[mx.array([1, 1, 1, 1])].add(mx.ones((4, 64, 1024), dtype))
+            expected = mx.array([0, 4], dtype).reshape(2, 1, 1)
+            self.assertTrue(mx.array_equal(out, mx.broadcast_to(expected, out.shape)))
 
     @unittest.skipIf(not mx.is_available(mx.gpu), "No GPU available")
     def test_array_at_complex_add_gpu(self):

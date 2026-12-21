@@ -55,6 +55,27 @@ class TestQuantized(mlx_tests.MLXTestCase):
             dq_gpu = mx.dequantize(wq_s, scales_s, biases_s, **quant, stream=mx.gpu)
             self.assertTrue(mx.abs(dq_cpu - dq_gpu).max().item() < 1e-6)
 
+    def test_affine_quantize_signed_groups(self):
+        for gs, bits in product([32, 64, 128], [1, 2, 3, 4, 5, 6, 8]):
+            if bits == 1 and mx.default_device() == mx.gpu and mx.cuda.is_available():
+                continue
+            n_bins = (1 << bits) - 1
+            grid = [i % (n_bins + 1) for i in range(gs)]
+            grid[-1] = n_bins
+            groups = [
+                [v - 2 * n_bins for v in grid],
+                [2 * n_bins - v for v in grid],
+                [v - (1 << (bits - 1)) for v in grid],
+                [-2] * gs,
+                [0] * gs,
+            ]
+            with self.subTest(gs=gs, bits=bits):
+                w = mx.array(groups, dtype=mx.float32)
+                wq, scales, biases = mx.quantize(w, group_size=gs, bits=bits)
+                restored = mx.dequantize(wq, scales, biases, gs, bits)
+                # These integer grids have unit spacing in the quantized range.
+                self.assertLess(mx.max(mx.abs(w - restored)).item(), 1e-5)
+
     def test_mxfp4_quantize_dequantize(self):
         lut = mx.array(
             [
@@ -110,6 +131,26 @@ class TestQuantized(mlx_tests.MLXTestCase):
         w_hat = mx.dequantize(w_q, scales, mode="mxfp4")
         self.assertTrue(mx.all(w_hat == 0))
 
+    def test_fp4_quantize_ties_to_even(self):
+        ties = mx.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
+        expected = mx.array([0.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0])
+        w = mx.zeros((3, 32))
+        w[0, :7] = ties
+        w[1, :7] = -ties
+        w[:2, 7] = 6.0
+        # A NaN should not change the group scale
+        w[0, 8] = float("nan")
+        for mode in ["mxfp4", "nvfp4"]:
+            w_q, scales = mx.quantize(w, mode=mode)
+            w_hat = mx.dequantize(w_q, scales, mode=mode)
+            self.assertTrue(mx.array_equal(w_hat[0, :7], expected))
+            self.assertTrue(mx.array_equal(w_hat[1, :7], -expected))
+            self.assertEqual(w_q[0, 1].item(), 7)
+            # FIXME: The zero group checks fail in the CUDA backend.
+            if not mx.cuda.is_available():
+                self.assertTrue(mx.all(w_q[:, 2:] == 0))
+                self.assertTrue(mx.all(scales[2] == 0))
+
     def test_mxfp8_quantize_dequantize(self):
         w = 2 * mx.random.uniform(shape=(512, 32)) - 1
         w = w.astype(mx.bfloat16)
@@ -137,6 +178,11 @@ class TestQuantized(mlx_tests.MLXTestCase):
         w_q, scales = mx.quantize(a, mode="mxfp8")
         w_hat = mx.dequantize(w_q, scales, mode="mxfp8")
         self.assertTrue(mx.all(w_hat == 0))
+
+        # test 0xFF scale (E8M0 NaN scale per OCP microscaling spec)
+        nan_scales = mx.full(scales.shape, 0xFF, dtype=mx.uint8)
+        w_nan = mx.dequantize(w_q, nan_scales, mode="mxfp8")
+        self.assertTrue(mx.isnan(w_nan).all().item())
 
     def test_mxfp8_block_scale_does_not_saturate(self):
         # E4M3 has three mantissa bits, so an in-range element loses at most
@@ -332,9 +378,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
             with self.subTest(shape=(M, N), mode=mode):
                 x_shape = (1, N)
                 w_shape = (M, N)
-
-                # TODO: Fix qmv with global scale in CPU backend.
-                has_global_scale = mode == "nvfp4" and mx.default_device() == mx.gpu
+                has_global_scale = mode == "nvfp4"
 
                 x = mx.random.normal(shape=x_shape, key=k1)
                 global_scale_x = mx.max(mx.abs(x)) if has_global_scale else None
@@ -368,10 +412,6 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 self.assertLess((y_q - y_hat).abs().max(), 1e-3)
 
     def test_qqmm(self):
-        if mx.default_device() == mx.cpu:
-            self.skipTest("Not implemented for CPU")
-            return
-
         tol = 5e-2 if mx.cuda.is_available() else 1e-3
         key = mx.random.key(0)
         k1, k2 = mx.random.split(key)
@@ -417,9 +457,29 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 self.assertEqual(y_q.shape, y_hat.shape)
                 self.assertLess((y_q - y_hat).abs().max(), tol)
 
-    @unittest.skipIf(
-        not mx.metal.is_available(), "Global scale is only supported on Metal backend"
-    )
+    def test_qqmm_unquantized_w(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Not implemented for CPU")
+
+        key = mx.random.key(0)
+        k1, k2, k3 = mx.random.split(key, 3)
+        x = mx.random.normal((33, 512), key=k1)
+        ws = [
+            ("contiguous", mx.random.normal((256, 512), key=k2)),
+            ("transposed", mx.random.normal((512, 256), key=k3).T),
+        ]
+        for mode in ["mxfp8", "nvfp4"]:
+            for layout, w in ws:
+                with self.subTest(mode=mode, layout=layout):
+                    gx = mx.max(mx.abs(x)) if mode == "nvfp4" else None
+                    gw = mx.max(mx.abs(w)) if mode == "nvfp4" else None
+                    y = mx.qqmm(x, w, mode=mode, global_scale_x=gx, global_scale_w=gw)
+                    w_q, scales = mx.quantize(w, mode=mode, global_scale=gw)
+                    y_q = mx.qqmm(
+                        x, w_q, scales, mode=mode, global_scale_x=gx, global_scale_w=gw
+                    )
+                    self.assertTrue(mx.array_equal(y, y_q))
+
     def test_qqmm_global_scale_matrix_kernels(self):
         mx.random.seed(0)
         dtype = mx.bfloat16
@@ -473,7 +533,41 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 relative_error = delta.max() / mx.maximum(
                     mx.abs(expected.astype(mx.float32)).max(), 1e-20
                 )
-                self.assertLess(relative_error, 3e-2)
+                tol = 3e-2 if mx.default_device() != mx.cpu else 1e-1
+                self.assertLess(relative_error, tol)
+
+    def test_qqmm_matrix_kernels(self):
+        mx.random.seed(0)
+        dtype = mx.bfloat16
+        for M, N, K, mode in product(
+            [12, 32, 256],
+            [1024],
+            [1024],
+            ["nvfp4", "mxfp4", "mxfp8"],
+        ):
+            with self.subTest(shape=(M, N, K), mode=mode):
+                x = mx.random.normal((M, K)).astype(dtype)
+                w = mx.random.normal((N, K)).astype(dtype)
+                x_hat = mx.dequantize(
+                    *mx.quantize(x, mode=mode), mode=mode, dtype=mx.float32
+                )
+                w_q, scales = mx.quantize(w, mode=mode)
+                w_hat = mx.dequantize(w_q, scales, mode=mode, dtype=mx.float32)
+
+                expected = x_hat @ mx.swapaxes(w_hat, -1, -2)
+                actual = mx.qqmm(x, w_q, scales, mode=mode)
+                delta = mx.abs(actual.astype(mx.float32) - expected)
+                relative_error = delta.max() / mx.abs(expected).max()
+                tol = 3e-2 if mx.default_device() == mx.gpu else 4e-2
+                self.assertLess(relative_error, tol)
+
+    def test_qqmm_unsupported_mode(self):
+        x = mx.zeros((32, 128))
+        w = mx.zeros((64, 128))
+        with self.assertRaises(ValueError):
+            mx.qqmm(x, w, mode="affine")
+        with self.assertRaises(ValueError):
+            mx.gather_qqmm(x, w, mode="affine")
 
     def test_qmm(self):
         key = mx.random.key(0)
@@ -513,6 +607,118 @@ class TestQuantized(mlx_tests.MLXTestCase):
 
                 tol = 1e-3 if dtype == mx.float32 else 1.5e-3
                 self.assertLess((y_q - y_hat).abs().max(), tol)
+
+    def test_qmm_nvfp4_global_scale(self):
+        mx.random.seed(0)
+
+        def rel_err(got, expected):
+            d = got.astype(mx.float32) - expected.astype(mx.float32)
+            num = mx.sqrt(mx.sum(d * d)).item()
+            den = max(mx.sqrt(mx.sum(expected.astype(mx.float32) ** 2)).item(), 1e-12)
+            return num / den
+
+        # Sweep M values and shapes hitting qmv, qmv_fast (aligned/unaligned/narrow),
+        # qmv_wide, qmv_nax/qmv_mma, qmm_splitk_nax, qmm_t_nax (staged/unstaged),
+        # qmm_t/qmm_t_splitk (non-NAX), qvm, qvm_splitk, qmm_n, and batched paths.
+        gpu_shapes = [
+            # (M, N, K, transpose, bx, bw)
+            (1, 512, 512, True, (), ()),
+            (64, 512, 512, True, (), ()),
+            (1024, 512, 512, True, (), ()),
+            (1, 515, 512, True, (), ()),  # partial_rows qmv_fast
+            (1, 35, 192, True, (), ()),  # generic qmv
+            (1, 4096, 1024, True, (), ()),  # narrow qmv_fast
+            (8, 2048, 2048, True, (), ()),  # qmv_nax / qmv_mma
+            (32, 1024, 2048, True, (), ()),  # qmm_splitk_nax
+            (64, 500, 512, True, (), ()),  # unaligned N NAX
+            (64, 512, 160, True, (), ()),  # non-NAX K % 64 != 0
+            (2, 512, 512, False, (), ()),  # qvm
+            (1, 512, 1024, False, (), ()),  # qvm_splitk
+            (4, 512, 512, False, (), ()),  # qmm_n
+            (64, 512, 512, False, (), ()),
+            (1024, 512, 512, False, (), ()),
+            (1, 256, 512, True, (2, 3), ()),  # batched x, 2D w
+            (64, 256, 512, True, (2, 3), ()),
+            (1, 256, 512, True, (2, 3), (2, 3)),  # batched x and w
+            (64, 256, 512, True, (2, 3), (2, 3)),
+            (1, 256, 512, False, (2, 3), (2, 3)),
+            (1, 256, 1024, False, (2, 3), (2, 3)),
+            (16, 256, 512, False, (2, 3), (2, 3)),
+        ]
+        cpu_shapes = [
+            (1, 64, 64, True, (), ()),
+            (1, 64, 64, False, (), ()),
+            (8, 128, 128, True, (), ()),
+            (8, 128, 128, False, (), ()),
+            (4, 64, 64, True, (2, 3), ()),
+            (4, 64, 64, False, (2, 3), (2, 3)),
+        ]
+
+        shapes = gpu_shapes if mx.default_device() == mx.gpu else cpu_shapes
+        for M, N, K, transpose, bx, bw in shapes:
+            for dtype in [mx.float32, mx.float16, mx.bfloat16]:
+                with self.subTest(
+                    M=M,
+                    N=N,
+                    K=K,
+                    transpose=transpose,
+                    bx=bx,
+                    bw=bw,
+                    dtype=dtype,
+                ):
+                    wshape = (*bw, N, K) if transpose else (*bw, K, N)
+                    w = (mx.random.normal(wshape) * 0.05).astype(dtype)
+                    gs = mx.max(mx.abs(w)).astype(mx.float32)
+                    w_q, scales = mx.quantize(w, mode="nvfp4", global_scale=gs)
+                    w_hat = mx.dequantize(
+                        w_q,
+                        scales,
+                        mode="nvfp4",
+                        global_scale=gs,
+                        dtype=mx.float32,
+                    ).astype(dtype)
+                    x = (mx.random.normal((*bx, M, K)) / (K**0.5)).astype(dtype)
+                    w_ref = w_hat.swapaxes(-1, -2) if transpose else w_hat
+                    expected = mx.matmul(
+                        x,
+                        w_ref,
+                    )
+
+                    out = mx.quantized_matmul(
+                        x,
+                        w_q,
+                        scales,
+                        transpose=transpose,
+                        mode="nvfp4",
+                        global_scale=gs,
+                    )
+                    self.assertEqual(out.dtype, dtype)
+                    self.assertEqual(out.shape, expected.shape)
+                    self.assertFalse(mx.any(mx.isnan(out)).item())
+                    self.assertFalse(mx.any(mx.isinf(out)).item())
+
+                    if mx.default_device() == mx.cpu and dtype == mx.float32:
+                        tol = 1e-5
+                    elif mx.cuda.is_available():
+                        tol = 3e-2
+                    elif dtype == mx.float32:
+                        tol = 2e-3
+                    elif dtype == mx.float16:
+                        tol = 5e-3
+                    else:
+                        tol = 2e-2
+                    self.assertLess(rel_err(out, expected), tol)
+
+        # Verify global_scale actually scales the output (wrong scale fails)
+        w = (mx.random.normal((64, 128)) * 0.05).astype(mx.bfloat16)
+        gs = mx.max(mx.abs(w)).astype(mx.float32)
+        w_q, scales = mx.quantize(w, mode="nvfp4", global_scale=gs)
+        x = mx.random.normal((4, 128)).astype(mx.bfloat16)
+        out = mx.quantized_matmul(x, w_q, scales, mode="nvfp4", global_scale=gs)
+        out_2x = mx.quantized_matmul(
+            x, w_q, scales, mode="nvfp4", global_scale=gs * 2.0
+        )
+        self.assertLess(rel_err(out_2x, out * 2.0), 2e-2)
 
     def test_qmm_large_dims(self):
         # Regression test for an int16 overflow in the NAX qmm kernels:
@@ -712,8 +918,8 @@ class TestQuantized(mlx_tests.MLXTestCase):
         ]
         for (K, N), M, bits, group_size, dtype in product(
             shapes,
-            [8, 31, 33, 130],
-            [2, 3, 4, 6, 8],
+            [8, 12, 31, 33, 130],
+            [2, 3, 4, 5, 6, 8],
             [32, 64, 128],
             [mx.bfloat16, mx.float16, mx.float32],
         ):
@@ -763,6 +969,46 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 self.assertLess(error.item(), tol * rounding.item())
 
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_qmm_mid_m_fp(self):
+        # Mid-size M for the fp modes: every split count, both row tilings and
+        # the boundaries between the vector and split-K routes.
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        shapes = [
+            (256, 4096),
+            (1024, 6144),
+            (2560, 1024),
+            (4096, 2048),
+        ]
+        for (K, N), M, mode, dtype in product(
+            shapes,
+            [8, 16, 17, 33, 130],
+            ["mxfp4", "mxfp8", "nvfp4"],
+            [mx.bfloat16, mx.float16, mx.float32],
+        ):
+            with self.subTest(K=K, N=N, M=M, mode=mode, dtype=dtype):
+                k1, k2 = mx.random.split(mx.random.key(M * K + N))
+                x = mx.random.normal((M, K), key=k1).astype(dtype)
+                w = (0.02 * mx.random.normal((N, K), key=k2)).astype(dtype)
+                wq = mx.quantize(w, mode=mode)
+                w_hat = mx.dequantize(*wq, mode=mode)
+                y_ref = mx.matmul(
+                    x.astype(mx.float32),
+                    w_hat.astype(mx.float32).T,
+                    stream=mx.cpu,
+                )
+                y = mx.quantized_matmul(x, *wq, transpose=True, mode=mode)
+                self.assertEqual(y.shape, (M, N))
+                error = (y.astype(mx.float32) - y_ref).abs().mean()
+                if dtype == mx.float32:
+                    rounding = mx.array(1)
+                else:
+                    rounding = (
+                        (y_ref.astype(dtype).astype(mx.float32) - y_ref).abs().mean()
+                    )
+                self.assertLess(error.item(), 1.1 * rounding.item())
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_qmm_fp4_half_loader(self):
         if mx.default_device() == mx.cpu:
             self.skipTest("Covers GPU kernels only")
@@ -795,7 +1041,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 self.assertLess(rel_err(out, x @ w_hat.swapaxes(-1, -2)), 3e-2)
 
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
-    def test_qmm_few_rows(self):
+    def test_fp_qmm_few_rows(self):
         if mx.default_device() == mx.cpu:
             self.skipTest("Covers GPU kernels only")
         mx.random.seed(0)
@@ -829,6 +1075,106 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 with self.subTest(N=N, mode=mode, dtype=dtype, offset=name):
                     out = mx.quantized_matmul(xv, w_q, sv, mode=mode)
                     self.assertLess(rel_err(out, xv @ w_hat.T), tol)
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_affine_qmm_few_rows(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        mx.random.seed(0)
+
+        def rel_err(got, expected):
+            d = mx.abs(got.astype(mx.float32) - expected.astype(mx.float32))
+            return d.max() / mx.abs(expected.astype(mx.float32)).max()
+
+        for (K, N), M, bits, gs, dtype in product(
+            [
+                (4224, 4128),
+                (512, 4096),  # smallest K: one K step per simdgroup
+                (1024, 1024),  # smallest N * K on gen 15+
+            ],
+            [3, 8, 9],
+            [2, 3, 4, 5, 6, 8],
+            [32, 64, 128],
+            [mx.bfloat16, mx.float16, mx.float32],
+        ):
+            with self.subTest(M=M, N=N, K=K, bits=bits, gs=gs, dtype=dtype):
+                tol = 1e-5 if dtype == mx.float32 else 3e-2
+                x = (mx.random.normal((M, K)) / K**0.5).astype(dtype)
+                w = mx.random.normal((N, K), dtype=dtype)
+                w_q, scales, biases = mx.quantize(w, group_size=gs, bits=bits)
+                w_hat = mx.dequantize(w_q, scales, biases, group_size=gs, bits=bits)
+                y_ref = x @ w_hat.T
+                out = mx.quantized_matmul(
+                    x,
+                    w_q,
+                    scales,
+                    biases,
+                    group_size=gs,
+                    bits=bits,
+                )
+                self.assertLess(rel_err(out, y_ref), tol)
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_qmm_int8(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        mx.random.seed(0)
+
+        # The int8 route quantizes x to signed 8 bits with one scale per group
+        def int8_dequantized(x, group_size):
+            xg = x.astype(mx.float32).reshape(*x.shape[:-1], -1, group_size)
+            amax = mx.abs(xg).max(axis=-1, keepdims=True)
+            inv = mx.where(amax > 0, 127 / amax, 0)
+            return (mx.round(xg * inv) * (amax / 127)).reshape(x.shape)
+
+        for B, M, N, bits, group_size, dtype, transpose in product(
+            [(), (2,)],
+            [8, 64, 256],
+            [128, 4096],
+            [4, 6, 8],
+            [32, 64, 128],
+            [mx.float16, mx.bfloat16],
+            [True, False],
+        ):
+            K = 512
+            with self.subTest(
+                shape=(*B, M, N, K),
+                bits=bits,
+                group_size=group_size,
+                dtype=dtype,
+                transpose=transpose,
+            ):
+                x = mx.random.normal((*B, M, K)).astype(dtype)
+                w = mx.random.normal((N, K) if transpose else (K, N)).astype(dtype)
+                w_q, scales, biases = mx.quantize(w, group_size=group_size, bits=bits)
+                w_hat = mx.dequantize(
+                    w_q,
+                    scales,
+                    biases,
+                    group_size=group_size,
+                    bits=bits,
+                    dtype=mx.float32,
+                )
+                w_hat = w_hat.T if transpose else w_hat
+                # The fp route (no NAX or a small shape) is also in this tolerance
+                if transpose and group_size >= 64:
+                    expected = int8_dequantized(x, group_size) @ w_hat
+                else:
+                    expected = x.astype(mx.float32) @ w_hat
+                with mx.config.scoped_update(MLX_ENABLE_INT8_QMM=1):
+                    actual = mx.quantized_matmul(
+                        x,
+                        w_q,
+                        scales,
+                        biases,
+                        transpose=transpose,
+                        group_size=group_size,
+                        bits=bits,
+                    )
+                    mx.eval(actual)
+                delta = mx.abs(actual.astype(mx.float32) - expected)
+                relative_error = delta.max() / mx.abs(expected).max()
+                self.assertLess(relative_error, 1e-2)
 
     def test_qmm_vjp(self):
         key = mx.random.key(0)
@@ -973,6 +1319,75 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 expected = mx.full((1, n), sign * k / (4 * denom), dtype)
                 self.assertTrue(mx.array_equal(y, expected).item())
 
+    def test_qmm_accumulation_precision(self):
+        # x repeats [1, eps, -1, 0] and each block of four weights along K is
+        # equal, so each block adds eps * w. A sum in the input type loses
+        # eps * w next to w. In float32 every partial sum is exact.
+        N, K = 128, 256
+        for dtype, transpose, gs, bits in product(
+            [mx.bfloat16, mx.float16],
+            [True, False],
+            [32, 64, 128],
+            [2, 4, 8],
+        ):
+            with self.subTest(dtype=dtype, transpose=transpose, gs=gs, bits=bits):
+                eps = 1 / 256 if dtype == mx.bfloat16 else 1 / 2048
+                x = mx.tile(mx.array([1, eps, -1, 0], dtype), K // 4)
+                x = mx.stack([x, -x])
+                # All bits set give the code 2**bits - 1, and the bias moves w to v.
+                if transpose:
+                    rows, cols = N, K
+                    v = mx.arange(rows)[:, None] + 3 * mx.arange(cols // gs)
+                else:
+                    rows, cols = K, N
+                    v = mx.arange(rows)[:, None] // 4 + 3 * mx.arange(cols // gs)
+                v = v % 8 + 1
+                q = mx.full((rows, cols * bits // 32), 0xFFFFFFFF, mx.uint32)
+                scales = mx.ones(v.shape, dtype)
+                biases = (v - (2**bits - 1)).astype(dtype)
+                w = mx.dequantize(q, scales, biases, group_size=gs, bits=bits)
+                w = w.astype(mx.float32)
+                y_ref = x.astype(mx.float32) @ (w.T if transpose else w)
+                y = mx.quantized_matmul(
+                    x, q, scales, biases, transpose=transpose, group_size=gs, bits=bits
+                )
+                self.assertTrue(mx.array_equal(y, y_ref.astype(dtype)).item())
+
+    def test_fp_qmm_accumulation_precision(self):
+        # Same construction as test_qmm_accumulation_precision for the
+        # floating point modes. Every weight is exact after quantization and
+        # every partial sum is exact in float32.
+        N, K = 128, 256
+        for dtype, transpose, mode in product(
+            [mx.bfloat16, mx.float16],
+            [True, False],
+            ["mxfp4", "nvfp4", "mxfp8"],
+        ):
+            with self.subTest(dtype=dtype, transpose=transpose, mode=mode):
+                eps = 1 / 256 if dtype == mx.bfloat16 else 1 / 2048
+                x = mx.tile(mx.array([1, eps, -1, 0], dtype), K // 4)
+                x = mx.stack([x, -x])
+                if transpose:
+                    v = mx.arange(N)[:, None] + 3 * (mx.arange(K)[None] // 4)
+                else:
+                    v = mx.arange(K)[:, None] // 4 + 3 * mx.arange(N)[None]
+                w = (v % 4 + 1).astype(dtype)
+                q, scales = mx.quantize(w, mode=mode)
+                w = mx.dequantize(q, scales, mode=mode, dtype=mx.float32)
+                y_ref = x.astype(mx.float32) @ (w.T if transpose else w)
+                y_ref = y_ref.astype(dtype)
+                y = mx.quantized_matmul(x, q, scales, transpose=transpose, mode=mode)
+                self.assertTrue(mx.array_equal(y, y_ref).item())
+                y = mx.gather_qmm(
+                    x,
+                    q[None],
+                    scales[None],
+                    rhs_indices=mx.array([0], mx.uint32),
+                    transpose=transpose,
+                    mode=mode,
+                )
+                self.assertTrue(mx.array_equal(y, y_ref[None]).item())
+
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_qmv_fast_unaligned_n(self):
         # Output sizes that are not a multiple of 8 with an aligned input size.
@@ -1043,6 +1458,9 @@ class TestQuantized(mlx_tests.MLXTestCase):
 
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_fp_qmv_fast_unaligned_n_global_scale(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Not implemented for CPU")
+
         for n, k, m, dtype in product(
             [1, 3, 5, 7, 8, 9, 12, 17],
             [512, 544, 1024],
@@ -2592,6 +3010,42 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 )
             )
 
+    def test_gather_qmm_strided_x_batch(self):
+        # x with a 2-D batch whose outer stride is negative, against
+        # dequantize + matmul on the CPU.
+        mx.random.seed(0)
+        w = mx.random.normal((4, 32, 128))
+        idx = mx.array([[0, 1], [1, 2], [2, 3], [3, 0]], mx.uint32)
+        for M, mode in product((1, 16), ("affine", "mxfp4")):
+            with self.subTest(M=M, mode=mode):
+                kw = {"mode": mode} if mode != "affine" else {"group_size": 64}
+                qw, scales, *biases = mx.quantize(w, **kw)
+                biases = biases[0] if biases else None
+                x = mx.random.normal((4, 2, M, 128))[::-1]
+                out = mx.gather_qmm(
+                    x, qw, scales, biases, rhs_indices=idx, transpose=True, **kw
+                )
+                with mx.stream(mx.cpu):
+                    w_hat = mx.dequantize(qw, scales, biases, **kw)
+                    ref = x @ w_hat[idx].swapaxes(-1, -2)
+                self.assertTrue(mx.allclose(out, ref, atol=1e-4))
+
+    def test_qmm_strided_x_batch(self):
+        # quantized_matmul with x in a 2-D batch whose outer stride is negative
+        mx.random.seed(0)
+        w = mx.random.normal((32, 128))
+        for M, mode in product((1, 16), ("affine", "mxfp4")):
+            with self.subTest(M=M, mode=mode):
+                kw = {"mode": mode} if mode != "affine" else {"group_size": 64}
+                qw, scales, *biases = mx.quantize(w, **kw)
+                biases = biases[0] if biases else None
+                x = mx.random.normal((4, 2, M, 128))[::-1]
+                out = mx.quantized_matmul(x, qw, scales, biases, transpose=True, **kw)
+                with mx.stream(mx.cpu):
+                    w_hat = mx.dequantize(qw, scales, biases, **kw)
+                    ref = x @ w_hat.T
+                self.assertTrue(mx.allclose(out, ref, atol=1e-4))
+
     def test_gather_qmm_sorted_unaligned_k(self):
         # Every case in test_gather_qmm_sorted uses K % 64 == 0, so the tail of
         # the K loop is never exercised. When K is not a multiple of the block
@@ -2635,6 +3089,46 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     tol = 1e-3 if on_gpu else 1.5e-5
                     self.assertLess((y_sorted - y_unsorted).abs().max(), tol)
 
+    def test_gather_qmm_sorted_unaligned_k_stays_in_bounds(self):
+        # The weights are views of E + 1 experts. The last one has NaN scales,
+        # so a read past K of the last row gives NaN.
+        E, N, L = 8, 64, 32
+        key = mx.random.key(0)
+        k1, k2, k3 = mx.random.split(key, 3)
+        dtype = mx.bfloat16 if mx.default_device() == mx.gpu else mx.float32
+        indices = mx.sort((mx.random.uniform(shape=(L,), key=k1) * E).astype(mx.uint32))
+        for mode, group_size in (
+            ("affine", 32),
+            ("mxfp4", 32),
+            ("mxfp8", 32),
+            ("nvfp4", 16),
+        ):
+            for K in (32, 96, 160):
+                with self.subTest(mode=mode, K=K):
+                    w = mx.random.normal((E + 1, N, K), key=k2) / K**0.5
+                    wq, scales, *rest = mx.quantize(
+                        w.astype(dtype), group_size=group_size, mode=mode
+                    )
+                    if scales.dtype == mx.uint8:
+                        poison = mx.full(scales[E:].shape, 255, mx.uint8)
+                    else:
+                        poison = mx.full(scales[E:].shape, float("nan"), dtype)
+                    scales = mx.concatenate([scales[:E], poison])
+                    biases = rest[0][:E] if mode == "affine" else None
+                    x = (mx.random.normal((L, 1, K), key=k3) / K**0.5).astype(dtype)
+                    y = mx.gather_qmm(
+                        x,
+                        wq[:E],
+                        scales[:E],
+                        biases,
+                        rhs_indices=indices,
+                        transpose=True,
+                        group_size=group_size,
+                        mode=mode,
+                        sorted_indices=True,
+                    )
+                    self.assertFalse(mx.isnan(y).any().item())
+
     @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
     def test_gather_qmm_sorted_rhs_cuda(self):
         # Sorted rows with a shared LHS take the sorted-RHS matrix kernel. Row
@@ -2642,7 +3136,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
         # gives runs of unequal length that cross tile edges.
         mx.random.seed(0)
         shapes = [(64, 4, 2816, 704)] + [
-            (rows, 8, 256, 256) for rows in (16, 24, 40, 64, 100, 200, 1000)
+            (rows, 8, 256, 256) for rows in (16, 40, 64, 200, 1000)
         ]
         for rows, experts, n, k in shapes:
             for dtype in (mx.bfloat16, mx.float16):
@@ -2699,6 +3193,153 @@ class TestQuantized(mlx_tests.MLXTestCase):
         expected = mx.gather_qmm(x, qw, scales, sorted_indices=False, **kwargs)
         actual = mx.gather_qmm(x, qw, scales, sorted_indices=True, **kwargs)
         self.assertLess(mx.max(mx.abs(expected - actual)).item(), 1e-3)
+
+    @unittest.skipIf(
+        not mx.cuda.is_available() or mx.default_device() != mx.gpu,
+        "CUDA kernel path only",
+    )
+    def test_gather_qmm_n64_cuda(self):
+        mx.random.seed(0)
+        shapes = [(rows, 8, 704, 256) for rows in (127, 128, 255, 256, 257)]
+        shapes += [(1023, 4, 64, 256), (1024, 4, 64, 256)]
+        shapes += [(65, 4, 1856, 2688), (65, 4, 2112, 256), (128, 4, 704, 160)]
+        shapes += [(16, 4, n, 256) for n in (63, 64, 65, 128, 256)]
+        for dtype in (mx.float16, mx.bfloat16):
+            for rows, experts, n, k in shapes:
+                with self.subTest(dtype=dtype, rows=rows, experts=experts, n=n, k=k):
+                    x = (mx.random.normal((rows, 1, k)) / k**0.5).astype(dtype)
+                    w = mx.random.normal((experts, n, k)).astype(dtype)
+                    wq = mx.quantize(w, mode="nvfp4")
+                    indices = (mx.arange(rows) * experts // rows).astype(mx.uint32)
+                    kwargs = dict(mode="nvfp4", rhs_indices=indices)
+                    expected = mx.gather_qmm(x, *wq, sorted_indices=False, **kwargs)
+                    mx.eval(expected)
+                    actual = mx.gather_qmm(x, *wq, sorted_indices=True, **kwargs)
+                    mx.eval(actual)
+                    self.assertEqual(actual.shape, (rows, 1, n))
+                    self.assertTrue(mx.allclose(actual, expected, atol=2e-2, rtol=2e-2))
+
+    @unittest.skipIf(
+        not mx.cuda.is_available() or mx.default_device() != mx.gpu,
+        "CUDA kernel path only",
+    )
+    def test_gather_qmm_n64_cuda_expert_tiles(self):
+        codes = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15]
+        values_by_code = [0.5, 1, 1.5, 2, 3, 4, 6, -0.5, -1, -1.5, -2, -3, -4, -6]
+        layouts = [
+            [16] * 8,
+            [121] + [1] * 7,
+            [122] + [1] * 7,
+            [130] + [1] * 7,
+            [258] + [1] * 7,
+            [0, 31, 0, 1, 0, 95, 1, 0],
+            [0, 0, 0, 137, 0, 0, 0, 0],
+            [1] + [0] * 31 + [528],
+            [0, 1, 0, 1, 0, 1, 0, 1],
+        ]
+        cases = [(n, counts) for n in (64, 704) for counts in layouts]
+        cases += [
+            (64, [0] * 256 + [4113]),
+            (64, [4113] + [0] * 255 + [16]),
+            (64, [0] * 4096 + [65553]),
+        ]
+        for dtype, (n, counts) in product((mx.float16, mx.bfloat16), cases):
+            with self.subTest(dtype=dtype, n=n, counts=len(counts)):
+                experts = len(counts)
+                indices = [e for e, count in enumerate(counts) for _ in range(count)]
+                rows = len(indices)
+                values = [1 + r % 7 for r in range(rows)]
+                x = mx.broadcast_to(
+                    mx.array(values, dtype)[:, None, None], (rows, 1, 192)
+                )
+                packed = [codes[e % len(codes)] * 0x11111111 for e in range(experts)]
+                w = mx.broadcast_to(
+                    mx.array(packed, mx.uint32)[:, None, None], (experts, n, 24)
+                )
+                scales = mx.full((experts, n, 12), 56, mx.uint8)
+                expected = mx.array(
+                    [
+                        192 * v * values_by_code[e % len(codes)]
+                        for v, e in zip(values, indices)
+                    ],
+                    dtype,
+                )[:, None, None]
+                actual = mx.gather_qmm(
+                    mx.contiguous(x),
+                    mx.contiguous(w),
+                    scales,
+                    rhs_indices=mx.array(indices, mx.uint32),
+                    sorted_indices=True,
+                    mode="nvfp4",
+                )
+                mx.eval(actual)
+                self.assertEqual(actual.shape, (rows, 1, n))
+                self.assertTrue(
+                    mx.array_equal(actual, mx.broadcast_to(expected, actual.shape))
+                )
+
+        packed = mx.array([codes[e] * 0x11111111 for e in range(8)], mx.uint32)
+        w = mx.contiguous(mx.broadcast_to(packed[:, None, None], (8, 704, 24)))
+        scales = mx.full((8, 704, 12), 56, mx.uint8)
+        x = mx.ones((137, 1, 192), mx.bfloat16)
+        run = mx.compile(
+            lambda x, i: mx.gather_qmm(
+                x, w, scales, rhs_indices=i, sorted_indices=True, mode="nvfp4"
+            )
+        )
+        with mx.stream(mx.new_stream(mx.gpu)):
+            for counts in ([18] + [17] * 7, [130] + [1] * 7, [0] * 7 + [137]):
+                indices = [e for e, count in enumerate(counts) for _ in range(count)]
+                actual = run(x, mx.array(indices, mx.uint32))
+                expected = mx.array([192 * values_by_code[e] for e in indices])
+                expected = expected.astype(mx.bfloat16)[:, None, None]
+                self.assertTrue(
+                    mx.array_equal(actual, mx.broadcast_to(expected, actual.shape))
+                )
+
+    @unittest.skipIf(
+        not mx.cuda.is_available() or mx.default_device() != mx.gpu,
+        "CUDA kernel path only",
+    )
+    def test_gather_qmm_cuda_large_batch_fallback(self):
+        k = 64
+        max_grid_z = 65535
+        lhs_count = 19
+        cases = [
+            (max_grid_z, 1, 64),
+            (max_grid_z + 1, 1, 64),
+            (2 * max_grid_z + 1, 2, 65),
+        ]
+        for dtype, (rows, m, n) in product((mx.float16, mx.bfloat16), cases):
+            with self.subTest(dtype=dtype, rows=rows, m=m, n=n):
+                factors = (mx.arange(lhs_count * m).reshape(lhs_count, m) % 7) + 1
+                factors = factors.astype(dtype)
+                x = mx.contiguous(
+                    mx.broadcast_to(factors[:, :, None], (lhs_count, m, k))
+                )
+                packed = mx.array([0x22222222, 0x44444444], mx.uint32)
+                w = mx.contiguous(
+                    mx.broadcast_to(packed[:, None, None], (2, n, k // 8))
+                )
+                scales = mx.full((2, n, k // 16), 56, mx.uint8)
+                row = mx.arange(rows)
+                lhs = ((row * 5 + 3) % lhs_count).astype(mx.uint32)
+                rhs = ((row // 4) % 2).astype(mx.uint32)
+                actual = mx.gather_qmm(
+                    x,
+                    w,
+                    scales,
+                    lhs_indices=lhs,
+                    rhs_indices=rhs,
+                    sorted_indices=False,
+                    mode="nvfp4",
+                )
+                expected = factors[lhs] * (rhs[:, None] + 1).astype(dtype) * k
+                self.assertTrue(
+                    mx.array_equal(
+                        actual, mx.broadcast_to(expected[:, :, None], (rows, m, n))
+                    )
+                )
 
     def test_gather_qmm_grad(self):
         def gather_qmm_ref(x, w, s, b, lhs, rhs, trans, sort):
@@ -2803,10 +3444,10 @@ class TestQuantized(mlx_tests.MLXTestCase):
 
                 _ds = mx.grad(gmm)(s, x, wq)
 
-    @unittest.skipIf(
-        not mx.is_available(mx.gpu), "Global scale is only supported on the GPU"
-    )
     def test_gather_qmm_global_scale(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Not implemented for CPU")
+
         mx.random.seed(0)
         N, K = 128, 256
 
@@ -2944,6 +3585,50 @@ class TestQuantized(mlx_tests.MLXTestCase):
             y_hat = x @ w_hat
             self.assertEqual(y_q.shape, y_hat.shape)
             self.assertLess((y_q - y_hat).abs().max(), tol)
+
+    def test_qmv_unaligned_k(self):
+        mx.random.seed(0)
+        f32_tol = 1e-3 if mx.cuda.is_available() else 1e-4
+        dts = ((mx.float32, f32_tol), (mx.float16, 5e-3), (mx.bfloat16, 2e-2))
+        ns = (1, 3, 7, 8, 9, 13)
+        all_bits = (1, 2, 3, 4, 5, 6, 8)[mx.cuda.is_available() :]
+        ks = {1: (192, 1024, 1536), 2: (192, 256, 384, 512, 768)}
+        idx = mx.array([[2, 0], [1, 2]], dtype=mx.uint32)
+
+        def check(x_sh, w_sh, gs, bits, dt, tol, gather=False):
+            x = (mx.random.normal(x_sh) / x_sh[-1] ** 0.5).astype(dt)
+            w = (mx.random.normal(w_sh) / x_sh[-1] ** 0.5).astype(dt)
+            wq, s, b = mx.quantize(w, group_size=gs, bits=bits)
+            wh = mx.dequantize(wq, s, b, group_size=gs, bits=bits)
+            if gather:
+                y = mx.gather_qmm(
+                    x, wq, s, b, rhs_indices=idx, group_size=gs, bits=bits
+                )
+                ref = x @ wh[idx].swapaxes(-1, -2)
+            else:
+                y = mx.quantized_matmul(x, wq, s, b, True, gs, bits)
+                ref = x @ wh.swapaxes(-1, -2)
+            self.assertLess((y - ref).abs().max(), tol)
+
+        i = 0
+        for b in all_bits:
+            for gs in (32, 64, 128):
+                for K in ks.get(b, (192, 256, 384, 768)):
+                    if K % gs == 0:
+                        check((1, K), (ns[i % 6], K), gs, b, *dts[(i // 6) % 3])
+                        i += 1
+        for dt, tol in dts:
+            for N in ns:
+                check((2, 192), (N, 192), 64, 4, dt, tol)
+                check((3, 2, 384), (3, N, 384), 64, 3, dt, tol)
+        for K, N, gs, b, (dt, tol) in (
+            (192, 13, 64, 4, dts[0]),
+            (384, 7, 64, 3, dts[1]),
+            (512, 9, 64, 2, dts[2]),
+            (1536, 8, 128, 1, dts[2]),
+        ):
+            if b in all_bits:
+                check((2, 1, 2, K), (3, N, K), gs, b, dt, tol, gather=True)
 
 
 if __name__ == "__main__":

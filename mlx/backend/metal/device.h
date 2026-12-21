@@ -14,9 +14,11 @@
 
 #include "mlx/array.h"
 #include "mlx/backend/common/gemma4_expert_qmm.h"
-#include "mlx/backend/common/metal_kernel.h"
+#include "mlx/backend/common/custom_kernel.h"
+#include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/resident.h"
 #include "mlx/device.h"
+#include "mlx/small_unordered_set.h"
 
 namespace mlx::core::metal {
 
@@ -246,6 +248,12 @@ class MLX_API CommandEncoder {
   bool needs_commit() const;
   void commit(std::function<void()> completion = nullptr);
   void synchronize();
+#ifndef NDEBUG
+  void verify_graph(
+      const char* primitive_name,
+      const std::vector<array>& inputs,
+      const std::vector<array>& outputs);
+#endif
 
   MTL::CommandBuffer* get_command_buffer() const {
     return buffer_.get();
@@ -293,6 +301,7 @@ class MLX_API CommandEncoder {
   bool needs_barrier_{false};
   bool wait_all_pending_{false};
   bool concurrent_{false};
+  bool wait_in_flight_{false};
   std::vector<array> temporaries_;
   BufferSet prev_inputs_;
   BufferSet prev_outputs_;
@@ -301,6 +310,9 @@ class MLX_API CommandEncoder {
   BufferSet concurrent_outputs_;
   BufferSet all_inputs_;
   BufferSet all_outputs_;
+#ifndef NDEBUG
+  std::vector<void*> registered_data_ptrs_;
+#endif
 
   // A map of prior command encoder outputs to their corresponding fence.
   std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
@@ -331,6 +343,9 @@ class MLX_API Device {
   // The device defaults, or the calling thread's limits where set
   // (mlx_metal_set_thread_command_buffer_limits).
   std::tuple<int, int> get_max_ops_mb_per_buffer() const;
+  std::tuple<int, int> get_default_max_ops_mb_per_buffer() const {
+    return std::make_tuple(max_ops_per_buffer_, max_mb_per_buffer_);
+  }
 
   MTL::Library* get_library(
       const std::string& name,
@@ -338,7 +353,7 @@ class MLX_API Device {
 
   MTL::Library* get_library(
       const std::string& name,
-      const CompileOptions& compile_options,
+      const fast::CompileOptions& compile_options,
       const std::function<std::string(void)>& builder);
 
   MTL::Library* get_library(
@@ -409,7 +424,7 @@ class MLX_API Device {
  private:
   NS::SharedPtr<MTL::Library> build_library_(
       const std::string& source_string,
-      const CompileOptions& compile_options = {});
+      const fast::CompileOptions& compile_options = {});
 
   NS::SharedPtr<MTL::Function> get_function_(
       const std::string& name,
@@ -471,6 +486,7 @@ std::unordered_map<int, CommandEncoder>& get_command_encoders();
 std::unordered_map<int, CommandEncoder>& get_global_command_encoders();
 NS::SharedPtr<NS::AutoreleasePool> new_scoped_memory_pool();
 
-bool is_nax_available();
+// Number of GPU cores, or 0 when it is not known.
+int gpu_core_count();
 
 } // namespace mlx::core::metal

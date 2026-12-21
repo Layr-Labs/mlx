@@ -66,6 +66,7 @@ TEST_CASE("prompt-sized affine qmm in every kernel build") {
             group_size,
             bits,
             "affine",
+            std::nullopt,
             Device::gpu);
         eval(out);
         return out;

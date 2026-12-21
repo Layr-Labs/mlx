@@ -1,7 +1,6 @@
 // Copyright © 2023-2024 Apple Inc.
+#include <algorithm>
 #include <functional>
-#include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/array.h"
 #include "mlx/ops.h"
@@ -92,11 +91,14 @@ array::array(
     const std::function<void(void*)>& deleter)
     : array_desc_(std::make_shared<ArrayDesc>(std::move(shape), dtype)) {
   auto buffer = allocator::make_buffer(data, nbytes());
-  if (buffer.ptr() == nullptr) {
+  if (buffer.ptr() == nullptr) { // require copying to managed buffer
     set_data(allocator::malloc(nbytes()));
     auto ptr = static_cast<char*>(data);
     std::copy(ptr, ptr + nbytes(), this->data<char>());
-    deleter(data);
+    if (deleter) {
+      deleter(data);
+    }
+    allocator::move_to_device_memory(this->buffer());
   } else {
     auto wrapped_deleter = [deleter](allocator::Buffer buffer) {
       auto ptr = buffer.raw_ptr();
@@ -250,6 +252,7 @@ void array::ArrayDesc::init() {
   for (const auto& in : inputs) {
     is_tracer |= in.is_tracer();
   }
+  is_backward = detail::InBackward::in_backward();
 }
 
 array::ArrayDesc::ArrayDesc(Shape shape, Dtype dtype)
@@ -271,97 +274,88 @@ array::ArrayDesc::ArrayDesc(
 }
 
 array::ArrayDesc::~ArrayDesc() {
-  // When an array description is destroyed it will delete a bunch of arrays
-  // that may also destroy their corresponding descriptions and so on and so
-  // forth.
-  //
-  // This calls recursively the destructor and can result in stack overflow, we
-  // instead put them in a vector and destroy them one at a time resulting in a
-  // max stack depth of 2.
+  // Walk the graph instead of recursing, which can overflow the stack. The way
+  // back up is kept in the slot the walk went down through.
   if (inputs.empty()) {
     return;
   }
 
-  std::vector<std::shared_ptr<ArrayDesc>> for_deletion;
-
-  // The distinct inputs (and their siblings) of `ad`, one reference each.
-  // A graph node has a few inputs, so a vector with a linear search does
-  // the work of a hash map without allocating a node per input; large
-  // input lists also get a hash index.
-  auto append_deletable_inputs = [&for_deletion](ArrayDesc& ad) {
-    constexpr size_t linear_max = 32;
-    // Ids are kept beside the arrays: a moved-out array has no id.
-    std::vector<std::pair<std::uintptr_t, array>> distinct;
-    std::unordered_set<std::uintptr_t> index;
-    auto contains = [&](std::uintptr_t id) {
-      if (distinct.size() <= linear_max) {
-        for (auto& x : distinct) {
-          if (x.first == id) {
-            return true;
-          }
-        }
-        return false;
-      }
-      return index.count(id) > 0;
-    };
-    auto insert = [&](const array& x) {
-      if (contains(x.id())) {
-        return;
-      }
-      distinct.emplace_back(x.id(), x);
-      if (distinct.size() == linear_max + 1) {
-        for (auto& y : distinct) {
-          index.insert(y.first);
-        }
-      } else if (distinct.size() > linear_max + 1) {
-        index.insert(x.id());
-      }
-    };
-    distinct.reserve(ad.inputs.size());
-    for (array& a : ad.inputs) {
-      if (a.array_desc_) {
-        insert(a);
-        for (auto& s : a.siblings()) {
-          insert(s);
-        }
-      }
+  // Same rule as release(): only this slot and the siblings refer to a.
+  auto is_last_reference = [](const array& a) {
+    if (!a.array_desc_) {
+      return false;
     }
-    ad.inputs.clear();
-    for (auto& [_, a] : distinct) {
-      bool is_deletable =
-          (a.array_desc_.use_count() <= a.siblings().size() + 1);
-      // An array with siblings is deletable only if all of its siblings
-      // are deletable
-      for (auto& s : a.siblings()) {
-        if (!is_deletable) {
-          break;
-        }
-        int is_input = contains(s.id());
-        is_deletable &=
-            s.array_desc_.use_count() <= a.siblings().size() + is_input;
-      }
-      if (is_deletable) {
-        for_deletion.push_back(std::move(a.array_desc_));
-      }
+    auto n = a.siblings().size();
+    return std::cmp_equal(a.array_desc_.use_count() - 1, n) &&
+        std::ranges::all_of(a.siblings(), [n](const array& s) {
+             return std::cmp_equal(s.array_desc_.use_count(), n);
+           });
+  };
+
+  // Break the sibling cycle so that d holds the only reference to each.
+  auto take_siblings = [](ArrayDesc& d) {
+    std::ranges::for_each(d.siblings, [](array& s) {
+      std::ranges::for_each(
+          s.array_desc_->siblings, [](array& ss) { ss.array_desc_ = nullptr; });
+      s.array_desc_->siblings.clear();
+    });
+  };
+
+  // Inputs first, then the siblings of a taken array.
+  auto slot = [](ArrayDesc& d) -> array& {
+    return d.inputs.empty() ? d.siblings.back() : d.inputs.back();
+  };
+  auto pop_slot = [](ArrayDesc& d) {
+    if (d.inputs.empty()) {
+      d.siblings.pop_back();
+    } else {
+      d.inputs.pop_back();
     }
   };
 
-  append_deletable_inputs(*this);
-
-  while (!for_deletion.empty()) {
-    // top is going to be deleted at the end of the block *after* the arrays
-    // with inputs have been moved into the vector
-    auto top = std::move(for_deletion.back());
-    for_deletion.pop_back();
-    append_deletable_inputs(*top);
-
-    // Clear out possible siblings to break circular references
-    for (auto& s : top->siblings) {
-      // Set to null here to avoid descending into top-level
-      // array destructor for siblings
-      s.array_desc_ = nullptr;
+  // current points to this without owning it.
+  auto current = std::shared_ptr<ArrayDesc>(std::shared_ptr<ArrayDesc>{}, this);
+  std::shared_ptr<ArrayDesc> parent;
+  while (true) {
+    auto& node = *current;
+    bool at_top = current.get() == this;
+    if (!node.inputs.empty() || (!at_top && !node.siblings.empty())) {
+      auto& next = slot(node);
+      bool is_sibling = node.inputs.empty();
+      if (!is_sibling && !is_last_reference(next)) {
+        node.inputs.pop_back();
+        continue;
+      }
+      auto& desc = *next.array_desc_;
+      if (desc.inputs.empty() && desc.siblings.empty()) {
+        pop_slot(node);
+        continue;
+      }
+      if (!is_sibling) {
+        take_siblings(desc);
+      }
+      // Nothing is left in node after this slot, so free it now.
+      bool is_last_slot = is_sibling
+          ? node.siblings.size() == 1
+          : node.inputs.size() == 1 && node.siblings.empty();
+      if (!at_top && is_last_slot) {
+        auto down = std::move(next.array_desc_);
+        pop_slot(node);
+        current = std::move(down);
+        continue;
+      }
+      auto down = std::exchange(next.array_desc_, std::move(parent));
+      parent = std::exchange(current, std::move(down));
+      continue;
     }
-    top->siblings.clear();
+    if (at_top) {
+      break;
+    }
+    // node is empty: go back up and destroy it.
+    auto& up = *parent;
+    auto done = std::move(current);
+    current = std::exchange(parent, std::move(slot(up).array_desc_));
+    pop_slot(up);
   }
 }
 

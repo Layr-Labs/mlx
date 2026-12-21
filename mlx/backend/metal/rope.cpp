@@ -18,6 +18,11 @@ void RoPE::eval_gpu(
   auto& in = inputs[0];
   auto& out = outputs[0];
 
+  if (in.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    return;
+  }
+
   auto& s = out.primitive().stream();
   auto& d = metal::device(s.device);
 
@@ -97,6 +102,7 @@ void RoPE::eval_gpu(
 
   bool with_freqs = inputs.size() == 3;
   std::string kname;
+  kname.reserve(32);
   concatenate(
       kname,
       "rope_",
@@ -105,6 +111,7 @@ void RoPE::eval_gpu(
       large ? "large_" : "",
       type_to_name(in));
   std::string hash_name;
+  hash_name.reserve(64);
   concatenate(
       hash_name,
       kname,

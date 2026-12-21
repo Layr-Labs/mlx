@@ -1,6 +1,9 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import math
+import os
+import unittest
+from itertools import product
 
 import mlx.core as mx
 import mlx_tests
@@ -329,6 +332,7 @@ class TestBlas(mlx_tests.MLXTestCase):
                     (2, 2),
                     (32, 32),
                     (64, 64),
+                    (300, 40),
                     (2048, 2048),
                 ):
                     for mi in (-1, 0, 1):
@@ -369,6 +373,8 @@ class TestBlas(mlx_tests.MLXTestCase):
                     ((32, 1, 128), (128, 64)),
                     ((1, 128), (32, 128, 64)),
                     ((1, 8, 4, 1, 128), (1, 8, 1, 128, 6)),
+                    ((3, 1, 300), (3, 300, 40)),
+                    ((2, 1, 1, 300), (1, 3, 300, 40)),
                 ):
                     self.__gemv_test(
                         shape_mat, shape_vec, mat_first=False, np_dtype=np_dtype
@@ -814,6 +820,21 @@ class TestBlas(mlx_tests.MLXTestCase):
                 self.assertListEqual(list(d_npy.shape), list(d_mlx.shape))
                 self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
 
+            # Matmul with vector and a long K, on a local generator to keep
+            # the global numpy state for later tests
+            rng = np.random.default_rng(0)
+            for k, n, batch in ((512, 128, (4,)), (8192, 2048, ())):
+                a_npy = rng.normal(0.0, 1.0 / 128, (k,)).astype(np.float32)
+                b_npy = rng.normal(0.0, 1.0 / 128, batch + (k, n)).astype(np.float32)
+
+                for c_shape in ((1,), (n,), batch + (n,)):
+                    c_npy = np.ones(c_shape).astype(np.float32)
+                    d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
+                    d_mlx = mx.addmm(
+                        mx.array(c_npy), mx.array(a_npy), mx.array(b_npy), alpha, beta
+                    )
+                    self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
+
             # Matmul with vector
             a_npy = np.random.normal(0.0, 1.0 / 128, (32, 128, 16)).astype(np.float32)
             b_npy = np.random.normal(0.0, 1.0 / 128, (16,)).astype(np.float32)
@@ -951,6 +972,19 @@ class TestBlas(mlx_tests.MLXTestCase):
                         out = mx.addmm(c, a, b_mx, 0.5, 2.0).astype(mx.float32)
                         ref_c = 0.5 * ref + 2.0 * c_r
                         self.assertTrue(np.allclose(out, ref_c, 1e-2, 0.125 * scale))
+
+    def test_matmul_large_output(self):
+        if not mx.cuda.is_available() or mx.default_device() == mx.cpu:
+            self.skipTest("CUDA only")
+
+        # M * N = 2**32 does not fit in int32
+        a = mx.ones((16384, 64), mx.float16)
+        b = mx.ones((64, 262144), mx.float16)
+        c = mx.ones((262144,), mx.float16)
+        out = a @ b
+        self.assertEqual(out[-1, -1].item(), 64.0)
+        out = mx.addmm(c, a, b, 1.0, 2.0)
+        self.assertEqual(out[-1, -1].item(), 66.0)
 
     def test_addmm_grad(self):
         def make_ref_addmm(alpha, beta):
@@ -1574,6 +1608,58 @@ class TestBlas(mlx_tests.MLXTestCase):
                     c2 = gather_mm_test(a, b, rhs)
                     self.assertTrue(mx.allclose(c1, c2, rtol=tol, atol=tol))
 
+                    # Size-1 axis from expand_dims
+                    a = a.squeeze(1)[:, None, :]
+                    c2 = gather_mm_test(a, b, rhs)
+                    self.assertTrue(mx.allclose(c1, c2, rtol=tol, atol=tol))
+
+    def test_gather_mm_sorted_tf32(self):
+        # conftest.py turns TF32 off, so this is the only test of the TF32
+        # grouped GEMM that sorted M == 1 gather_mm and segmented_mm use on
+        # CUDA. TF32 keeps 10 mantissa bits: each input is off by at most
+        # 2^-10 relative, so each product by 2^-9, and the output by
+        # 2^-9 * sum(|a| * |b|), plus the float32 accumulation error.
+        def tf32_bound(a_abs, b_abs, K):
+            return (2**-9 + K * 2**-24) * (a_abs @ b_abs)
+
+        def check(out, ref, bound):
+            self.assertEqual(out.shape, ref.shape)
+            self.assertTrue(mx.all(mx.abs(out - ref) <= bound).item())
+
+        E, R = 8, 100
+        for K, N, b_transposed in product((100, 1000), (64, 100), (False, True)):
+            with self.subTest(K=K, N=N, b_transposed=b_transposed):
+                a = mx.random.normal((R, 1, K))
+                b = mx.random.normal((E, N, K) if b_transposed else (E, K, N))
+                if b_transposed:
+                    b = b.swapaxes(-1, -2)
+                # Expert 0 gets no rows.
+                rhs = mx.sort(mx.random.randint(1, E, shape=(R,)))
+                with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+                    out = mx.gather_mm(a, b, rhs_indices=rhs, sorted_indices=True)
+                    mx.eval(out)
+                with mx.stream(mx.cpu):
+                    ref = a @ b[rhs]
+                    bound = tf32_bound(mx.abs(a), mx.abs(b[rhs]), K)
+                check(out, ref, bound)
+
+        M, N, K = 64, 100, 1000
+        a = mx.random.normal((M, K))
+        b = mx.random.normal((K, N))
+        segments = mx.array([[0, 300], [300, 300], [300, K]], dtype=mx.uint32)
+        with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            out = mx.segmented_mm(a, b, segments)
+            mx.eval(out)
+        with mx.stream(mx.cpu):
+            ref = mx.stack([a[:, s:e] @ b[s:e] for s, e in segments.tolist()])
+            bound = mx.stack(
+                [
+                    tf32_bound(mx.abs(a[:, s:e]), mx.abs(b[s:e]), K)
+                    for s, e in segments.tolist()
+                ]
+            )
+        check(out, ref, bound)
+
     def test_gather_mm_sorted_vjp(self):
         def gather_mm_ref(a, b, rhs):
             b = b[rhs]
@@ -1600,6 +1686,210 @@ class TestBlas(mlx_tests.MLXTestCase):
         self.assertTrue(mx.allclose(c1[0], c2[0], atol=1e-4))
         self.assertTrue(mx.allclose(dc1[0], dc2[0], atol=1e-4))
         self.assertTrue(mx.allclose(dc1[1], dc2[1], atol=1e-4))
+
+    def test_gather_mm_strided_batch(self):
+        # Operands whose matrices are packed but whose batch is not, e.g. one
+        # half of a fused [E, 2N, K] expert stack.
+        def check(a, b, rhs, sorted_indices, tol):
+            c1 = a @ b.reshape(-1, *b.shape[-2:])[rhs]
+            c2 = mx.gather_mm(a, b, rhs_indices=rhs, sorted_indices=sorted_indices)
+            self.assertEqual(c1.shape, c2.shape)
+            self.assertTrue(mx.allclose(c1, c2, rtol=tol, atol=tol))
+
+        # 16-bit CUDA cases are in test_gather_mm_unaligned_operands: before
+        # sm80 the CUDA gather kernel rounds each 16-bit product, so it does not
+        # match a 16-bit matmul to 1e-3.
+        dtypes = [(mx.float32, 1e-4)]
+        if mx.metal.is_available() and mx.default_device() == mx.gpu:
+            dtypes += [
+                (mx.float16, 1e-3),
+                (mx.bfloat16, 1e-2),
+            ]
+
+        E = 4
+        rhs_sorted = mx.array([0, 0, 1, 1, 1, 2, 3, 3], mx.uint32)
+        rhs_unsorted = mx.array([3, 1, 0, 2, 2, 0, 1, 3], mx.uint32)
+        # M = 16 reaches the tiled gather kernels on backends that use a
+        # matrix-vector kernel for small M.
+        for (N, K), M, sorted_indices, (dtype, tol) in product(
+            ((32, 64), (12, 64), (12, 36)), (1, 4, 16), (True, False), dtypes
+        ):
+            rhs = rhs_sorted if sorted_indices else rhs_unsorted
+            a = mx.random.normal((8, M, K), dtype=dtype)
+
+            def sub_test(name, a, b, idx=rhs):
+                with self.subTest(
+                    b=name, N=N, K=K, M=M, sorted_indices=sorted_indices, dtype=dtype
+                ):
+                    check(a, b, idx, sorted_indices, tol)
+
+            # [E, N, K] halves transposed to [E, K, N] as nn.SwitchLinear does
+            fused = mx.random.normal((E, 2 * N, K), dtype=dtype)
+            for i, w in enumerate(mx.split(fused, 2, axis=1)):
+                sub_test(f"transposed half {i}", a, w.swapaxes(-1, -2))
+            sub_test("transposed reversed", a, fused[::-1, :N].swapaxes(-1, -2))
+
+            # Row major [E, K, N] halves of a fused [E, 2K, N] stack
+            fused = mx.random.normal((E, 2 * K, N), dtype=dtype)
+            for i, b in enumerate(mx.split(fused, 2, axis=1)):
+                sub_test(f"row major half {i}", a, b)
+
+            # 4-D expert stacks, with and without a single batch stride
+            fused = mx.random.normal((2, 4, K, N), dtype=dtype)
+            sub_test("4d strided", a, fused[:, ::2])
+            sub_test("4d reversed", a, fused[::-1, ::2])
+            fused = mx.random.normal((4, 4, K, N), dtype=dtype)
+            idx = mx.array([0, 1, 3, 3, 4, 5, 6, 7], mx.uint32)
+            if not sorted_indices:
+                idx = idx[::-1]
+            sub_test("4d not strided", a, fused[:, :2], idx)
+
+            # 4-D batches that collapse to one negative stride
+            fused = mx.random.normal((2, 2, K, N), dtype=dtype)
+            sub_test("4d fully reversed", a, fused[::-1, ::-1])
+            fused = mx.random.normal((2, 2, N, K), dtype=dtype)
+            bt = fused[::-1, ::-1].swapaxes(-1, -2)
+            sub_test("4d fully reversed transposed", a, bt)
+            x = mx.random.normal((2, 4, M, K), dtype=dtype)
+            bt = mx.random.normal((E, N, K), dtype=dtype).swapaxes(-1, -2)
+            sub_test("a 4d fully reversed", x[::-1, ::-1], bt, rhs.reshape(2, 4))
+
+            # One matrix broadcast over the experts (batch stride 0)
+            w = mx.random.normal((1, K, N), dtype=dtype)
+            sub_test("broadcast", a, mx.broadcast_to(w, (E, K, N)))
+            wt = mx.broadcast_to(w.swapaxes(-1, -2), (E, N, K))
+            sub_test("broadcast transposed", a, wt.swapaxes(-1, -2))
+
+            # A strided batch of a
+            b = mx.random.normal((E, K, N), dtype=dtype)
+            x = mx.random.normal((8, 2 * M, K), dtype=dtype)
+            sub_test("a strided", x[:, M:], b)
+
+            # Column major a
+            x = mx.random.normal((8, K, M), dtype=dtype)
+            sub_test("a transposed", x.swapaxes(-1, -2), b)
+
+            # A batch of a that broadcasts with the indices
+            sub_test("a broadcast", a[:1], b)
+
+    @unittest.skipIf(mx.default_device() != mx.gpu, "16-bit gather_mm needs a GPU")
+    def test_gather_mm_unaligned_operands(self):
+        # 16-bit operands whose contiguous axis, base pointer or batch stride
+        # does not allow 16-byte loads, and an aligned strided control.
+        E, K = 4, 64
+        dtype = mx.float16
+        rhs_sorted = mx.array([0, 0, 1, 1, 1, 2, 3, 3], mx.uint32)
+        rhs_unsorted = mx.array([3, 1, 0, 2, 2, 0, 1, 3], mx.uint32)
+        for M, sorted_indices in product((1, 4, 12), (True, False)):
+            rhs = rhs_sorted if sorted_indices else rhs_unsorted
+            a = mx.random.normal((8, M, K), dtype=dtype)
+
+            def sub_test(name, a, b):
+                with self.subTest(b=name, M=M, sorted_indices=sorted_indices):
+                    c1 = mx.gather_mm(
+                        a, b, rhs_indices=rhs, sorted_indices=sorted_indices
+                    )
+                    b32 = b.astype(mx.float32).reshape(-1, *b.shape[-2:])
+                    c2 = (a.astype(mx.float32) @ b32[rhs]).astype(dtype)
+                    self.assertTrue(mx.allclose(c1, c2, rtol=1e-2, atol=2e-2))
+
+            sub_test("row major N=12", a, mx.random.normal((E, K, 12), dtype=dtype))
+            x = mx.random.normal((8, K, M), dtype=dtype)
+            sub_test(
+                "a transposed",
+                x.swapaxes(-1, -2),
+                mx.random.normal((E, K, 32), dtype=dtype),
+            )
+            flat = mx.random.normal((E * K * 32 + 4,), dtype=dtype)
+            sub_test("offset 4", a, flat[4:].reshape(E, K, 32))
+            flat = mx.random.normal((E * (K * 32 + 4),), dtype=dtype)
+            sub_test(
+                "batch stride K*N+4",
+                a,
+                mx.as_strided(flat, (E, K, 32), (K * 32 + 4, 32, 1)),
+            )
+            fused = mx.random.normal((E, 64, K), dtype=dtype)
+            sub_test(
+                "transposed half 1", a, mx.split(fused, 2, axis=1)[1].swapaxes(-1, -2)
+            )
+
+    def test_matmul_negative_batch_strides(self):
+        # Batches with a negative stride on the outer axis, on the innermost
+        # axis or on the only axis, against numpy.
+        np.random.seed(0)
+        views = {
+            "outer": lambda x: x[::-1, ::2],
+            "inner": lambda x: x[::2, ::-1],
+            "3d": lambda x: x[0, ::-1],
+        }
+
+        shapes = ((1, 64, 32), (4, 64, 32), (16, 64, 32), (16, 64, 1))
+        for view, (M, K, N), b_transposed in product(views, shapes, (False, True)):
+            with self.subTest(view=view, M=M, K=K, N=N, b_transposed=b_transposed):
+
+                def arr(*shape):
+                    x = np.random.normal(size=(4, 4) + shape).astype(np.float32)
+                    return views[view](mx.array(x))
+
+                a, c = arr(M, K), arr(M, N)
+                b = arr(N, K).swapaxes(-1, -2) if b_transposed else arr(K, N)
+                a_np, b_np, c_np = (np.array(x) for x in (a, b, c))
+                self.assertTrue(
+                    np.allclose(np.array(a @ b), a_np @ b_np, rtol=1e-4, atol=1e-4)
+                )
+                self.assertTrue(
+                    np.allclose(
+                        np.array(mx.addmm(c, a, b)),
+                        c_np + a_np @ b_np,
+                        rtol=1e-4,
+                        atol=1e-4,
+                    )
+                )
+
+    def test_block_masked_mm_negative_batch_strides(self):
+        # Operands with negative or broadcast (zero) batch strides and a
+        # reversed batch of masks, against numpy. Each matrix of the batch has
+        # its own operand masks.
+        np.random.seed(0)
+        bs, K, N = 32, 64, 64
+
+        def dense(*shape):
+            return mx.array(np.random.normal(size=shape).astype(np.float32))
+
+        def arr(*shape):
+            return dense(*shape)[::-1, ::2]
+
+        def mask(dtype, *shape):
+            u = np.random.uniform(size=shape)
+            m = u < 0.6 if dtype == mx.bool_ else np.where(u < 0.6, u, 0)
+            return mx.array(m).astype(dtype)[::-1, ::2]
+
+        def expand(m, rows, cols):
+            m = np.repeat(np.repeat(np.array(m), bs, axis=-2), bs, axis=-1)
+            return m[..., :rows, :cols]
+
+        layouts = {
+            "reversed": lambda M: (arr(4, 4, M, K), arr(4, 4, K, N)),
+            "a transposed reversed": lambda M: (
+                arr(4, 4, K, M).swapaxes(-1, -2),
+                dense(4, 2, K, N),
+            ),
+            "a broadcast": lambda M: (dense(M, K), dense(4, 2, K, N)),
+            "b broadcast": lambda M: (dense(4, 2, M, K), dense(K, N)),
+            "b fully reversed": lambda M: (dense(4, 2, M, K), dense(4, 2, K, N)[::-1]),
+        }
+        for M, layout, mask_dtype in product((1, 64), layouts, (mx.bool_, mx.float32)):
+            with self.subTest(M=M, layout=layout, mask_dtype=mask_dtype):
+                tm = (M + bs - 1) // bs
+                a, b = layouts[layout](M)
+                out_mask = mask(mask_dtype, 4, 4, tm, N // bs)
+                lhs_mask = mask(mask_dtype, 4, 4, tm, K // bs)
+                rhs_mask = mask(mask_dtype, 4, 4, K // bs, N // bs)
+                out = mx.block_masked_mm(a, b, bs, out_mask, lhs_mask, rhs_mask)
+                a_np = np.array(a) * expand(lhs_mask, M, K)
+                b_np = np.array(b) * expand(rhs_mask, K, N)
+                ref = (a_np @ b_np) * expand(out_mask, M, N)
+                self.assertTrue(np.allclose(np.array(out), ref, rtol=1e-4, atol=1e-4))
 
     def test_segmented_mm(self):
         def segmented_mm_ref(a, b, s):
@@ -1670,6 +1960,64 @@ class TestBlas(mlx_tests.MLXTestCase):
         s = mx.reshape(s, (2, 2, 4, 2))
         c = mx.segmented_mm(a, a.T, s)
         self.assertEqual(c.shape, (2, 2, 4, 10, 10))
+
+    @unittest.skipIf(
+        not mx.cuda.is_available() or "CI" in os.environ,
+        "only implemented in CUDA backend",
+    )
+    def test_grouped_mm(self):
+        def token_offsets(sizes):
+            offsets = [sum(sizes[:g]) for g in range(len(sizes))]
+            return mx.array(offsets, mx.int32).reshape(len(sizes), 1, 1)
+
+        def grouped_mm_ref(a, b, sizes):
+            c = []
+            lo = 0
+            for g, size in enumerate(sizes):
+                if size > 0:
+                    c.append(a[lo : lo + size] @ b[g])
+                lo += size
+            return mx.concatenate(c, axis=0)
+
+        K, N = 64, 32
+        allocations = [
+            [16, 16, 16, 16],
+            [5, 11, 1, 47],
+            [5, 11, 1, 47, 15],
+            [0, 7, 9, 0],
+            [0, 0, 0, 24],
+            [64],
+        ]
+        # in cudnn's grouped matmul tf32 can't be disabled.
+        # So we only test float16 and bfloat16 for now.
+        dtypes = [(mx.float16, 1e-3), (mx.bfloat16, 1e-2)]
+
+        for allocation, b_transposed, a_transposed, (dtype, tol) in product(
+            allocations, (True, False), (True, False), dtypes
+        ):
+            with self.subTest(
+                sizes=allocation,
+                b_transposed=b_transposed,
+                a_transposed=a_transposed,
+                dtype=dtype,
+            ):
+                E = len(allocation)
+                T = sum(allocation)
+                a_shape = (K, T) if a_transposed else (T, K)
+                b_shape = (E, N, K) if b_transposed else (E, K, N)
+                a = mx.random.normal(a_shape, dtype=dtype)
+                b = mx.random.normal(b_shape, dtype=dtype)
+                if a_transposed:
+                    a = a.swapaxes(-1, -2)
+                if b_transposed:
+                    b = b.swapaxes(-1, -2)
+                offsets = token_offsets(allocation)
+
+                c1 = grouped_mm_ref(a, b, allocation)
+                c2 = mx.grouped_mm(a, b, token_offsets=offsets)
+                self.assertEqual(c2.shape, (T, N))
+                self.assertEqual(c2.dtype, dtype)
+                self.assertTrue(mx.allclose(c1, c2, rtol=tol, atol=tol))
 
     def test_gemv_gemm_same_precision(self):
         mx.random.seed(0)

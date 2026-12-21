@@ -26,7 +26,7 @@ void new_thread_unsafe_stream(Stream s) {
   encoders.try_emplace(s.index, d, s.index, d.residency_sets());
 }
 
-void eval(array& arr) {
+void eval(array& arr, bool needs_fence) {
   auto pool = metal::new_scoped_memory_pool();
   auto s = arr.primitive().stream();
   auto& encoder = metal::get_command_encoder(s);
@@ -44,6 +44,12 @@ void eval(array& arr) {
         encoder.get_command_buffer(), arr.primitive());
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
+  // The kernel is queued, so a later failure must not run it again.
+  arr.set_status(array::Status::evaluated);
+  for (auto& sib : arr.siblings()) {
+    sib.set_status(array::Status::evaluated);
+  }
+
   // Keep the inputs and siblings alive until the command buffer completes;
   // the output is skipped when an input donated its buffer to it. Retention
   // is batched per command buffer (`retain_until_completed`): a hash set plus
@@ -66,10 +72,24 @@ void eval(array& arr) {
     }
   }
 
+#if !defined(NDEBUG) && !defined(MLX_METAL_RELEASE)
+  encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
+#endif
+
+  // Retain the raw buffer of output when it is passed to another stream, see
+  // test_gpu_output_read_on_other_stream_lifetime for the test case.
+  if (needs_fence) {
+    if (auto* ptr = arr.buffer().ptr(); ptr) {
+      auto* buffer = static_cast<MTL::Buffer*>(ptr);
+      encoder.retain_until_completed(std::shared_ptr<void>(
+          buffer->retain(), [](void* p) { static_cast<MTL::Buffer*>(p)->release(); }));
+    }
+  }
+
   if (encoder.needs_commit()) {
     encoder.end_encoding();
-    scheduler::notify_new_task(s);
-    encoder.commit([s]() { scheduler::notify_task_completion(s); });
+    auto active = std::make_shared<scheduler::ActiveTask>(s);
+    encoder.commit([active]() { active->done(); });
   }
 }
 

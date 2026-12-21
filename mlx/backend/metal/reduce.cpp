@@ -242,27 +242,6 @@ inline auto output_grid_for_col_reduce(
   return get_2d_grid_dims(out_shape, out_strides);
 }
 
-// Metal silently truncates a grid dimension past UINT32_MAX threads, so a
-// column reduction too wide for one dispatch is split into several, each
-// covering the BN-wide column blocks starting at column_offset.
-inline void dispatch_col_reduce(
-    CommandEncoder& compute_encoder,
-    int64_t n_columns,
-    int BN,
-    int threadgroup_size,
-    size_t grid_y,
-    size_t grid_z) {
-  const int64_t n_blocks = (n_columns + BN - 1) / BN;
-  const int64_t max_blocks = UINT32_MAX / threadgroup_size;
-  const MTL::Size group_dims(threadgroup_size, 1, 1);
-  for (int64_t start = 0; start < n_blocks; start += max_blocks) {
-    const int64_t blocks = std::min(max_blocks, n_blocks - start);
-    compute_encoder.set_bytes(start * BN, 11);
-    compute_encoder.dispatch_threads(
-        MTL::Size(threadgroup_size * blocks, grid_y, grid_z), group_dims);
-  }
-}
-
 std::pair<Dtype, Dtype> remap_reduce_types(
     const array& in,
     const std::string& op_name) {
@@ -309,8 +288,11 @@ std::pair<Dtype, Dtype> remap_reduce_types(
       default:
         break;
     }
-    if (in.dtype().size() == 1) {
+    if (in.dtype() == bool_) {
       return {bool_, bool_};
+    } else if (in.dtype().size() == 1) {
+      // A Metal bool must hold 0 or 1, so read int8 and uint8 as int8.
+      return {int8, bool_};
     } else if (in.dtype().size() == 2) {
       return {int16, bool_};
     } else if (in.dtype().size() == 4) {
@@ -440,18 +422,15 @@ void row_reduce_small(
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   auto [in_type, out_type] = remap_reduce_types(in, op_name);
   const std::string func_name = "row_reduce_small";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
+
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -537,18 +516,14 @@ void row_reduce_looped(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   const std::string func_name = "row_reduce_looped";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -586,8 +561,8 @@ void row_reduce_general_dispatch(
   // Prepare the arguments for the kernel
   RowReduceArgs args(in, plan, axes);
 
-  // Case 1: The row is small
-  if (args.row_size <= 64) {
+  // Case 1: The row is small and the kernel's 32-bit counter cannot wrap
+  if (args.row_size <= 64 && args.non_row_reductions <= UINT32_MAX - 31) {
     return row_reduce_small(in, out, op_name, args, compute_encoder, d, s);
   }
 
@@ -621,18 +596,15 @@ void strided_reduce_small(
 
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   const std::string func_name = "col_reduce_small";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
+
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -712,18 +684,14 @@ void strided_reduce_longcolumn(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   std::string func_name = "col_reduce_longcolumn";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -774,7 +742,11 @@ void strided_reduce_longcolumn(
   compute_encoder.set_input_array(intermediate, 0);
   compute_encoder.set_output_array(out, 1);
   second_args.encode(compute_encoder);
-  dispatch_col_reduce(compute_encoder, out.size(), BN, threadgroup_size, 1, 1);
+  dispatch_threadgroups_in_slices(
+      compute_encoder,
+      (out.size() + BN - 1) / BN,
+      threadgroup_size,
+      [&](int64_t block) { compute_encoder.set_bytes(block * BN, 11); });
 }
 
 void strided_reduce_looped(
@@ -801,7 +773,9 @@ void strided_reduce_looped(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   std::string func_name = "col_reduce_looped";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
@@ -809,11 +783,11 @@ void strided_reduce_looped(
   concatenate(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_",
-      std::to_string(BM),
+      BM,
       "_",
-      std::to_string(BN),
+      BN,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -834,11 +808,11 @@ void strided_reduce_looped(
   compute_encoder.set_input_array(in, 0);
   compute_encoder.set_output_array(out, 1);
   args.encode(compute_encoder);
-  dispatch_col_reduce(
+  dispatch_threadgroups_in_slices(
       compute_encoder,
-      args.reduction_stride,
-      BN,
+      (args.reduction_stride + BN - 1) / BN,
       threadgroup_size,
+      [&](int64_t block) { compute_encoder.set_bytes(block * BN, 11); },
       out_grid_size.width,
       out_grid_size.height);
 }
@@ -879,7 +853,10 @@ void strided_reduce_2pass(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   std::string func_name = "col_reduce_2pass";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
+
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
@@ -887,11 +864,11 @@ void strided_reduce_2pass(
   concatenate(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_",
-      std::to_string(BM),
+      BM,
       "_",
-      std::to_string(BN),
+      BN,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -913,11 +890,11 @@ void strided_reduce_2pass(
   compute_encoder.set_output_array(intermediate, 1);
   args.encode(compute_encoder);
   compute_encoder.set_bytes(out_size, 12);
-  dispatch_col_reduce(
+  dispatch_threadgroups_in_slices(
       compute_encoder,
-      args.reduction_stride,
-      BN,
+      (args.reduction_stride + BN - 1) / BN,
       threadgroup_size,
+      [&](int64_t block) { compute_encoder.set_bytes(block * BN, 11); },
       out_grid_size.width * outer_blocks,
       out_grid_size.height);
 
@@ -951,7 +928,11 @@ void strided_reduce_2pass(
   compute_encoder.set_input_array(intermediate, 0);
   compute_encoder.set_output_array(out, 1);
   second_args.encode(compute_encoder);
-  dispatch_col_reduce(compute_encoder, out.size(), BN, threadgroup_size, 1, 1);
+  dispatch_threadgroups_in_slices(
+      compute_encoder,
+      (out.size() + BN - 1) / BN,
+      threadgroup_size,
+      [&](int64_t block) { compute_encoder.set_bytes(block * BN, 11); });
 }
 
 void strided_reduce_general_dispatch(

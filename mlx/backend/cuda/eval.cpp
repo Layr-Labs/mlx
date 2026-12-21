@@ -10,6 +10,8 @@
 #include "mlx/scheduler.h"
 #include "mlx/utils.h"
 
+#include <memory>
+
 #include <nvtx3/nvtx3.hpp>
 
 namespace mlx::core::gpu {
@@ -40,7 +42,7 @@ void new_thread_unsafe_stream(Stream s) {
   encoders.try_emplace(s.index, d);
 }
 
-void eval(array& arr) {
+void eval(array& arr, bool needs_fence) {
   nvtx3::scoped_range r("gpu::eval");
   // Ensure CUDA context is active on this thread. Required when MLX is called
   // from threads that have not yet established a CUDA context (e.g. thread
@@ -56,6 +58,11 @@ void eval(array& arr) {
     }
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
+  // The kernel is queued, so a later failure must not run it again.
+  arr.set_status(array::Status::evaluated);
+  for (auto& sib : arr.siblings()) {
+    sib.set_status(array::Status::evaluated);
+  }
 
   auto& stream = arr.primitive().stream();
   auto& encoder = cu::get_command_encoder(stream);
@@ -70,10 +77,13 @@ void eval(array& arr) {
     encoder.add_temporary(s);
   }
 
+#ifndef NDEBUG
+  encoder.verify_graph(arr.primitive().name());
+#endif
+
   if (encoder.needs_commit()) {
-    scheduler::notify_new_task(stream);
-    encoder.add_completed_handler(
-        [stream]() { scheduler::notify_task_completion(stream); });
+    auto active = std::make_shared<scheduler::ActiveTask>(stream);
+    encoder.add_completed_handler([active]() { active->done(); });
     encoder.commit();
   }
 }
@@ -89,6 +99,21 @@ void synchronize(Stream s) {
 }
 
 void clear_streams() {
+  auto sync = [](auto& encoders) {
+    for (auto& item : encoders) {
+      item.second.synchronize();
+    }
+  };
+  sync(cu::get_command_encoders());
+  if (is_main_thread()) {
+    sync(cu::get_global_command_encoders());
+  }
+
+  // Graph caches reference the cuDNN handle. Destroy both before thread exit.
+  clear_cudnn_conv_cache();
+  clear_cudnn_sdpa_cache();
+  clear_cudnn_handles_cache();
+
   cu::get_command_encoders().clear();
   if (is_main_thread()) {
     cu::get_global_command_encoders().clear();

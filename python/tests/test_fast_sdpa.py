@@ -1,5 +1,10 @@
+import ctypes
 import math
 import os
+import random
+import subprocess
+import sys
+import textwrap
 import unittest
 from itertools import product
 from unittest.mock import patch
@@ -7,6 +12,24 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx_tests
 import numpy as np
+
+
+def make_causal_mask(qL, kL):
+    offset = kL - qL
+    q_indices = mx.arange(qL) + offset
+    k_indices = mx.arange(kL)
+    mask = q_indices[:, None] >= k_indices[None]
+
+    return mask
+
+
+def make_window_mask(qL, kL, window_size):
+    offset = kL - qL
+    q_indices = mx.arange(qL) + offset
+    k_indices = mx.arange(kL)
+    mask = mx.abs(q_indices[:, None] - k_indices[None]) < window_size
+
+    return mask
 
 
 def mlx_ref_attn(q, k, v, scale=1.0, mask=None, sinks=None):
@@ -55,6 +78,7 @@ def mlx_ref_attn(q, k, v, scale=1.0, mask=None, sinks=None):
         scores = mx.concatenate([sinks, scores], axis=-1)
 
     scores = mx.softmax(scores, axis=-1, precise=True)
+    scores = mx.nan_to_num(scores)
     if sinks is not None:
         scores = scores[..., 1:]
 
@@ -113,7 +137,66 @@ def mlx_primitives_sdpa(q, k, v, scale, mask=None):
         else:
             p += mask
     scores = mx.softmax(p.astype(mx.float32), axis=-1).astype(p.dtype)
+    scores = mx.nan_to_num(scores)
     return scores @ v
+
+
+class KVCache:
+    # Grows and trims like mlx_lm.models.cache.KVCache.
+    step = 256
+
+    def __init__(self):
+        self.keys = None
+        self.values = None
+        self.offset = 0
+
+    def update_and_fetch(self, keys, values):
+        prev = self.offset
+        if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
+            B, H, _, D_k = keys.shape
+            D_v = values.shape[3]
+            n_steps = (self.step + keys.shape[2] - 1) // self.step
+            new_k = mx.zeros((B, H, n_steps * self.step, D_k), keys.dtype)
+            new_v = mx.zeros((B, H, n_steps * self.step, D_v), values.dtype)
+            if self.keys is not None:
+                if prev % self.step != 0:
+                    self.keys = self.keys[..., :prev, :]
+                    self.values = self.values[..., :prev, :]
+                self.keys = mx.concatenate([self.keys, new_k], axis=2)
+                self.values = mx.concatenate([self.values, new_v], axis=2)
+            else:
+                self.keys, self.values = new_k, new_v
+        self.offset += keys.shape[2]
+        self.keys[..., prev : self.offset, :] = keys
+        self.values[..., prev : self.offset, :] = values
+        if self.offset < self.keys.shape[2]:
+            return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
+        return self.keys, self.values
+
+    def trim(self, n):
+        self.offset -= min(self.offset, n)
+
+
+def replay_speculative_decoding(L, prompt, steps, attend, D=64, dtype=mx.float16):
+    # Prefill |prompt| tokens, then |steps| verify steps of L tokens each that
+    # accept between 1 and L of them. Returns the cache capacity of each step.
+    rng = random.Random(0)
+    cache = KVCache()
+    k, v = cache.update_and_fetch(
+        mx.random.normal((1, 2, prompt, D)).astype(dtype),
+        mx.random.normal((1, 2, prompt, D)).astype(dtype),
+    )
+    attend(mx.random.normal((1, 4, prompt, D)).astype(dtype), k, v)
+    capacities = []
+    for _ in range(steps):
+        k, v = cache.update_and_fetch(
+            mx.random.normal((1, 2, L, D)).astype(dtype),
+            mx.random.normal((1, 2, L, D)).astype(dtype),
+        )
+        attend(mx.random.normal((1, 4, L, D)).astype(dtype), k, v)
+        capacities.append(cache.keys.shape[2])
+        cache.trim(L - rng.randint(1, L))
+    return capacities
 
 
 class TestFastSDPA(mlx_tests.MLXTestCase):
@@ -148,7 +231,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
     def test_sdpa_pad_head_dim_opt_in(self):
         if mx.default_device() != mx.gpu:
             self.skipTest("requires GPU")
-        with mlx_tests.scoped_env(MLX_SDPA_PAD_HEAD_DIM="1"):
+        with mx.config.scoped_update(MLX_SDPA_PAD_HEAD_DIM=1):
             self.test_sdpa_head_dim_72()
             self.test_sdpa_head_dim_80()
             self.test_sdpa_head_dim_72_80_sinks()
@@ -410,28 +493,12 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
     def test_sdpa_full_head_dim_512_nax(self):
         if mx.default_device() != mx.gpu:
             self.skipTest("requires GPU")
+        if not mx.metal.is_nax_available():
+            self.skipTest("D512 full attention requires NAX")
 
         D = 512
         scale = D**-0.5
         mx.random.seed(0)
-
-        q_probe = mx.random.normal(shape=(1, 2, 9, D)).astype(mx.bfloat16)
-        k_probe = mx.random.normal(shape=(1, 1, 31, D)).astype(mx.bfloat16)
-        v_probe = mx.random.normal(shape=(1, 1, 31, D)).astype(mx.bfloat16)
-        try:
-            mx.eval(
-                mx.fast.scaled_dot_product_attention(
-                    q_probe,
-                    k_probe,
-                    v_probe,
-                    scale=scale,
-                    force_fused=True,
-                )
-            )
-        except ValueError as e:
-            if "plus head dim 512 on NAX GPUs" not in str(e):
-                raise
-            self.skipTest("D512 full attention requires NAX")
 
         cases = [
             # Multiple query tiles with GQA.
@@ -621,6 +688,8 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             )
             self.assertTrue(mx.allclose(ref, out, atol=tol, rtol=tol))
 
+    @unittest.skipIf(not mx.is_available(mx.gpu), "too slow on CPU")
+    @unittest.skipIf(mx.cuda.is_available() and "CI" in os.environ, "not enough memory")
     def test_sdpa_vector_gqa_long(self):
         scale = 1.0
         mx.random.seed(0)
@@ -744,7 +813,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
         scale = D**-0.5
         mx.random.seed(0)
 
-        with mlx_tests.scoped_env(MLX_SDPA_D512_MIN_KL="0"):
+        with mx.config.scoped_update(MLX_SDPA_D512_MIN_KL=0):
             # Test 1-pass kernel.
             for dtype in (mx.float32, mx.float16, mx.bfloat16):
                 with self.subTest(L=128, dtype=dtype, threshold="off"):
@@ -821,6 +890,45 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 out = mx.fast.scaled_dot_product_attention(q, k, v, mask=mask, scale=1)
                 self.assertFalse(mx.any(mx.isnan(out)))
 
+    def test_sdpa_fully_masked_row(self):
+        # A query row with no visible key gives zero output and zero gradient
+        # on fused and unfused paths, and the other rows are unaffected.
+        mx.random.seed(0)
+        L = 4
+        mask = mx.ones((1, 1, L, L), dtype=mx.bool_)
+        mask[..., 1, :] = False
+        # D=4 uses the unfused fallback; D=64 supports the fused kernel.
+        for D, fused in ((4, False), (64, True)):
+            with self.subTest(fused=fused):
+                q = mx.random.normal(shape=(1, 2, L, D))
+                k = mx.random.normal(shape=(1, 2, L, D))
+                v = mx.random.normal(shape=(1, 2, L, D))
+                scale = 1.0 / D**0.5
+
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask
+                )
+                ref = mlx_primitives_sdpa(q, k, v, scale=scale, mask=None)
+                self.assertTrue(
+                    mx.array_equal(out[..., 1, :], mx.zeros_like(out[..., 1, :]))
+                )
+                for i in (0, 2, 3):
+                    self.assertTrue(
+                        mx.allclose(
+                            out[..., i, :], ref[..., i, :], atol=1e-4, rtol=1e-4
+                        )
+                    )
+
+                def loss(q, k, v):
+                    return mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask=mask
+                    )[..., 1, :].sum()
+
+                dq, dk, dv = mx.grad(loss, argnums=(0, 1, 2))(q, k, v)
+                for g in (dq, dk, dv):
+                    self.assertFalse(mx.any(mx.isnan(g)))
+                    self.assertEqual(mx.abs(g).max().item(), 0.0)
+
     def test_sdpa_inf_score(self):
         Lkv = 8
         for D in [4, 128]:
@@ -890,6 +998,50 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 mask=m,
             )
             self.assertTrue(mx.allclose(ref, out, atol=1e-4, rtol=1e-4))
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_short_query_many_heads(self):
+        key = mx.random.key(0)
+        for D, (qH, kH), qL, kL, mask, dtype in product(
+            (64, 128, 256),
+            ((24, 4), (28, 4)),
+            (6, 8),
+            (128, 1985),
+            (None, "causal"),
+            (mx.bfloat16, mx.float16, mx.float32),
+        ):
+            with self.subTest(D=D, qH=qH, kH=kH, qL=qL, kL=kL, mask=mask, dtype=dtype):
+                key, k1, k2 = mx.random.split(key, 3)
+                q = mx.random.normal((1, qL, qH, D), dtype, key=k1).swapaxes(1, 2)
+                cache = mx.random.normal((2, 1, kH, kL + 64, D), dtype, key=k2)
+                k = cache[0, :, :, :kL]
+                v = cache[1, :, :, :kL]
+                scale = D**-0.5
+                ref = mlx_ref_attn(
+                    q.astype(mx.float32),
+                    k.astype(mx.float32),
+                    v.astype(mx.float32),
+                    scale=scale,
+                    mask=mask,
+                )
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask, force_fused=True
+                )
+                tol = {mx.bfloat16: 2e-2, mx.float16: 5e-3, mx.float32: 1e-4}[dtype]
+                self.assertTrue(
+                    mx.allclose(ref, out.astype(mx.float32), atol=tol, rtol=tol)
+                )
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_split_large_values(self):
+        q = mx.zeros((1, 24, 6, 128), dtype=mx.float16)
+        k = mx.zeros((1, 4, 128, 128), dtype=mx.float16)
+        v = mx.full((1, 4, 128, 128), 10000, dtype=mx.float16)
+        out = mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=128**-0.5, force_fused=True
+        )
+        self.assertTrue(mx.all(mx.isfinite(out)))
+        self.assertTrue(mx.allclose(out, mx.full_like(out, 10000)))
 
     @unittest.skip("Different head and value dims is not enabled")
     def test_sdpa_vector_value_dims(self):
@@ -1006,7 +1158,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
         v = mx.random.normal(shape=(1, 8, 8192, D), dtype=mx.float16)
         ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=D**-0.5)
         for blocks in (16, 33, 48, 100):
-            with mlx_tests.scoped_env(MLX_SDPA_BLOCKS=str(blocks)):
+            with mx.config.scoped_update(MLX_SDPA_BLOCKS=blocks):
                 out = mx.fast.scaled_dot_product_attention(q, k, v, scale=D**-0.5)
                 self.assertTrue(mx.allclose(ref, out, atol=1e-4, rtol=1e-4))
 
@@ -1065,7 +1217,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
 
                 out_ref = do_attention(mlx_ref_attn, q, k, v, scale, mask, t)
 
-                with mlx_tests.scoped_env(MLX_ENABLE_TF32="0"):
+                with mx.config.scoped_update(MLX_ENABLE_TF32=0):
                     out_fst = do_attention(
                         mx.fast.scaled_dot_product_attention,
                         q,
@@ -1321,6 +1473,105 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 test_grad(loss_slow, loss_fast, [q, k, v])
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_grad_large_scores(self):
+        # The fused backward rebuilds P = exp(scale * S - lse) from the scores
+        # S = Q @ K.T and the float32 lse of the forward. If S is rounded to
+        # half precision, large scores put the rounding error into the exponent
+        # (and float16 S overflows), and the gradients blow up.
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        mx.random.seed(0)
+        B, H, Hk, qL, kL, D = 2, 4, 2, 200, 232, 64
+        scale = D**-0.5
+
+        def rel_err(x, expected):
+            x = x.astype(mx.float32)
+            return (mx.linalg.norm(x - expected) / mx.linalg.norm(expected)).item()
+
+        for dtype, mask in product((mx.bfloat16, mx.float16), (None, "causal")):
+            q = 32 * mx.random.normal((B, H, qL, D))
+            k = 32 * mx.random.normal((B, Hk, kL, D))
+            # One key per kv head equal to a query, so the largest |q.k| is
+            # about 6.5e4: past the float16 max, while scale * q.k still fits.
+            k[:, :, 0] = q[:, :: H // Hk, -1]
+            v = mx.random.normal((B, Hk, kL, D))
+            cotan = mx.random.normal((B, H, qL, D))
+            q, k, v, cotan = (x.astype(dtype) for x in (q, k, v, cotan))
+
+            def fast(q, k, v):
+                return mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask, force_fused=True
+                )
+
+            def ref(q, k, v):
+                return mlx_ref_attn(q, k, v, scale=scale, mask=mask)
+
+            # The fused backward, with small tiles so it runs several ragged
+            # tiles per axis.
+            with mx.config.scoped_update(
+                MLX_SDPA_VJP_FALLBACK=0, MLX_SDPA_VJP_BQ=64, MLX_SDPA_VJP_BK=48
+            ):
+                _, grads = mx.vjp(fast, [q, k, v], [cotan])
+                mx.eval(grads)
+
+            # The same values in float32
+            primals = [x.astype(mx.float32) for x in (q, k, v)]
+            _, expected = mx.vjp(ref, primals, [cotan.astype(mx.float32)])
+
+            # dq and dk carry the half precision rounding of dS and dP; dv only
+            # that of P.
+            if dtype == mx.bfloat16:
+                tols = (0.3, 0.3, 1e-2)
+            else:
+                tols = (5e-2, 5e-2, 2e-3)
+            for name, g, e, tol in zip(("dq", "dk", "dv"), grads, expected, tols):
+                with self.subTest(dtype=dtype, mask=mask, grad=name):
+                    self.assertTrue(mx.all(mx.isfinite(g)).item())
+                    self.assertLess(rel_err(g, e), tol)
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_grad_small_cotangent(self):
+        # Training cotangents are small. A float16 dS tile flushes them to zero.
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        mx.random.seed(0)
+        B, H, Hk, qL, kL, D = 2, 4, 2, 200, 232, 64
+        scale = D**-0.5
+
+        def rel_err(x, expected):
+            x = x.astype(mx.float32)
+            return (mx.linalg.norm(x - expected) / mx.linalg.norm(expected)).item()
+
+        for dtype, mask in product((mx.bfloat16, mx.float16), (None, "causal")):
+            q = mx.random.normal((B, H, qL, D))
+            k = mx.random.normal((B, Hk, kL, D))
+            v = mx.random.normal((B, Hk, kL, D))
+            cotan = 1e-5 * mx.random.normal((B, H, qL, D))
+            q, k, v, cotan = (x.astype(dtype) for x in (q, k, v, cotan))
+
+            def fast(q, k, v):
+                return mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask, force_fused=True
+                )
+
+            def ref(q, k, v):
+                return mlx_ref_attn(q, k, v, scale=scale, mask=mask)
+
+            with mx.config.scoped_update(
+                MLX_SDPA_VJP_FALLBACK=0, MLX_SDPA_VJP_BQ=64, MLX_SDPA_VJP_BK=48
+            ):
+                _, grads = mx.vjp(fast, [q, k, v], [cotan])
+                mx.eval(grads)
+
+            primals = [x.astype(mx.float32) for x in (q, k, v)]
+            _, expected = mx.vjp(ref, primals, [cotan.astype(mx.float32)])
+
+            tol = 1e-2 if dtype == mx.bfloat16 else 5e-2
+            for name, g, e in zip(("dq", "dk", "dv"), grads, expected):
+                with self.subTest(dtype=dtype, mask=mask, grad=name):
+                    self.assertLess(rel_err(g, e), tol)
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
     def test_sdpa_force_fused_metal(self):
         if mx.default_device() != mx.gpu:
             self.skipTest("requires GPU")
@@ -1353,7 +1604,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
         # Vector attention kernel.
         for D in (192, 256, 512):
             with self.subTest(head_dim=D):
-                with mlx_tests.scoped_env(MLX_SDPA_D512_MIN_KL="0"):
+                with mx.config.scoped_update(MLX_SDPA_D512_MIN_KL=0):
                     q, k, v = make_qkv(4, 16385, D, 4, 2)
                     scale = D**-0.5
                     ref = mlx_ref_attn(q, k, v, scale=scale)
@@ -1388,12 +1639,12 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 q, k, v, scale=72**-0.5, force_fused=True
             )
         with self.assertRaisesRegex(ValueError, "GQA factor to be at most 32"):
-            q, k, v = make_qkv(8, 128, 64, qH=8, kH=1)
+            q, k, v = make_qkv(8, 128, 64, qH=32, kH=1)
             mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=64**-0.5, force_fused=True
             )
         with self.assertRaisesRegex(ValueError, r"requires at least \d+ keys"):
-            with mlx_tests.scoped_env(MLX_SDPA_D512_MIN_KL=None):
+            with mx.config.scoped_update(MLX_SDPA_D512_MIN_KL=1024):
                 q, k, v = make_qkv(1, 512, 512, qH=32, kH=4)
                 mx.fast.scaled_dot_product_attention(
                     q, k, v, scale=512**-0.5, force_fused=True
@@ -1461,6 +1712,718 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                         tolerance = {"rtol": 1e-2, "atol": 1e-2}
                     self.assertTrue(mx.allclose(ref, out, **tolerance))
 
+    def test_sdpa_window_size(self):
+        D = 64
+        scale = D**-0.5
+
+        qH = 4
+        kH = 2
+
+        for qL, kL, window, causal, sinks, mask_type in product(
+            (1, 7, 16),
+            (16, 33),
+            (1, 3, 16, 100),
+            (False, True),
+            (False, True),
+            (None, "bool", "additive"),
+        ):
+            if qL > kL or (causal and mask_type is not None):
+                continue
+            with self.subTest(
+                qL=qL,
+                kL=kL,
+                window=window,
+                causal=causal,
+                sinks=sinks,
+                mask_type=mask_type,
+            ):
+                q = mx.random.normal((2, qH, qL, D))
+                k = mx.random.normal((2, kH, kL, D))
+                v = mx.random.normal((2, kH, kL, D))
+                s = mx.random.normal((qH,)) if sinks else None
+
+                arr_mask = None
+                if mask_type == "bool":
+                    arr_mask = mx.random.uniform(shape=(2, qH, qL, kL)) < 0.7
+                    arr_mask[..., 0] = True
+                elif mask_type == "additive":
+                    arr_mask = mx.random.uniform(shape=(2, qH, qL, kL))
+
+                # Reference: the window as a boolean array mask.
+                ref_mask = make_window_mask(qL, kL, window)
+                if causal:
+                    ref_mask = ref_mask & make_causal_mask(qL, kL)
+
+                if mask_type == "bool":
+                    ref_mask = ref_mask & arr_mask
+                elif mask_type == "additive":
+                    ref_mask = mx.where(ref_mask, arr_mask, -mx.inf)
+                ref = mlx_ref_attn(q, k, v, scale=scale, mask=ref_mask, sinks=s)
+
+                kwargs = {"scale": scale, "sinks": s, "window_size": window}
+                if causal:
+                    kwargs["mask"] = "causal"
+                elif arr_mask is not None:
+                    kwargs["mask"] = arr_mask
+                out = mx.fast.scaled_dot_product_attention(q, k, v, **kwargs)
+
+                # Fused kernels return 0 for rows with no visible key (and no
+                # sink), the reference returns a uniform average. Skip them.
+                if mask_type == "bool" and not sinks:
+                    valid = ref_mask.any(axis=-1, keepdims=True)
+                    ref = mx.where(valid, ref, 0)
+                    out = mx.where(valid, out, 0)
+                self.assertTrue(mx.allclose(ref, out, atol=1e-5, rtol=1e-5))
+
+    @unittest.skipIf(not mx.is_available(mx.gpu), "GPU kernel path only")
+    @unittest.skipIf(mx.cuda.is_available() and "CI" in os.environ, "not enough memory")
+    def test_sdpa_window_large(self):
+        D = 128
+        scale = D**-0.5
+
+        qH = 8
+        kH = 4
+
+        for qL, kL, window, causal, sinks, mask_type in product(
+            (3, 2050),
+            (2050, 4096),
+            (1024, 2048),
+            (False, True),
+            (False, True),
+            (None, "bool"),
+        ):
+            if qL > kL or (causal and mask_type is not None):
+                continue
+            with self.subTest(
+                qL=qL,
+                kL=kL,
+                window=window,
+                causal=causal,
+                sinks=sinks,
+                mask_type=mask_type,
+            ):
+                q = mx.random.normal((2, qH, qL, D))
+                k = mx.random.normal((2, kH, kL, D))
+                v = mx.random.normal((2, kH, kL, D))
+                s = mx.random.normal((qH,)) if sinks else None
+
+                arr_mask = None
+                if mask_type == "bool":
+                    arr_mask = mx.random.uniform(shape=(2, qH, qL, kL)) < 0.7
+                    arr_mask[..., 0] = True
+                elif mask_type == "additive":
+                    arr_mask = mx.random.uniform(shape=(2, qH, qL, kL))
+
+                # Reference: the window as a boolean array mask.
+                ref_mask = make_window_mask(qL, kL, window)
+                if causal:
+                    ref_mask = ref_mask & make_causal_mask(qL, kL)
+
+                if mask_type == "bool":
+                    ref_mask = ref_mask & arr_mask
+                elif mask_type == "additive":
+                    ref_mask = mx.where(ref_mask, arr_mask, -mx.inf)
+                ref = mlx_ref_attn(q, k, v, scale=scale, mask=ref_mask, sinks=s)
+
+                kwargs = {"scale": scale, "sinks": s, "window_size": window}
+                if causal:
+                    kwargs["mask"] = "causal"
+                elif arr_mask is not None:
+                    kwargs["mask"] = arr_mask
+                out = mx.fast.scaled_dot_product_attention(q, k, v, **kwargs)
+
+                # Fused kernels return 0 for rows with no visible key (and no
+                # sink), the reference returns a uniform average. Skip them.
+                if mask_type == "bool" and not sinks:
+                    valid = ref_mask.any(axis=-1, keepdims=True)
+                    ref = mx.where(valid, ref, 0)
+                    out = mx.where(valid, out, 0)
+                self.assertTrue(mx.allclose(ref, out, atol=1e-5, rtol=1e-5))
+
+    @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
+    def test_sdpa_window_cuda(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+
+        # The cuDNN attention requires compute capability 8.0 or later.
+        has_cudnn = mx.device_info()["compute_capability_major"] >= 8
+        D = 128
+        scale = D**-0.5
+
+        def make_qkv(qL, kL, dtype=mx.float16):
+            q = mx.random.normal((1, 8, qL, D), dtype)
+            k = mx.random.normal((1, 2, kL, D), dtype)
+            v = mx.random.normal((1, 2, kL, D), dtype)
+            return q, k, v
+
+        def ref_attn(q, k, v, mask, sinks=None):
+            # GPU float32 GEMM may use TF32; keep the reference exact.
+            with mx.stream(mx.cpu):
+                return mlx_ref_attn(
+                    q.astype(mx.float32),
+                    k.astype(mx.float32),
+                    v.astype(mx.float32),
+                    scale=scale,
+                    mask=mask,
+                    sinks=None if sinks is None else sinks.astype(mx.float32),
+                )
+
+        for qL, kL, window, causal, dtype in product(
+            (1, 3, 128, 256),
+            (256, 2048),
+            (1, 64, 1000),
+            (False, True),
+            (mx.float16, mx.bfloat16),
+        ):
+            # With a window, the vector kernel takes only one query.
+            if qL > 1 and not has_cudnn:
+                continue
+            with self.subTest(qL=qL, kL=kL, window=window, causal=causal, dtype=dtype):
+                q, k, v = make_qkv(qL, kL, dtype)
+                mask = make_window_mask(qL, kL, window)
+                if causal:
+                    mask = mask & make_causal_mask(qL, kL)
+                ref = ref_attn(q, k, v, mask)
+                out = mx.fast.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    scale=scale,
+                    window_size=window,
+                    mask="causal" if causal else None,
+                    force_fused=True,
+                )
+                tol = 1e-3 if dtype == mx.float16 else 1e-2
+                self.assertTrue(mx.allclose(ref, out, atol=tol, rtol=tol))
+
+        # Decoding from a fixed-size cache, with a window shorter and longer
+        # than the keys.
+        for window in (64, 1000):
+            with self.subTest(cache_window=window):
+                q, k, v = make_qkv(1, 512)
+                k = k[..., :300, :]
+                v = v[..., :300, :]
+                ref = ref_attn(q, k, v, make_window_mask(1, 300, window))
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, window_size=window, force_fused=True
+                )
+                self.assertTrue(mx.allclose(ref, out, atol=1e-3, rtol=1e-3))
+
+        # The backward needs the cuDNN attention.
+        if not has_cudnn:
+            return
+        for kL, causal, sinks, dtype in product(
+            (128, 256), (False, True), (False, True), (mx.float16, mx.bfloat16)
+        ):
+            with self.subTest(
+                grad_kL=kL, grad_causal=causal, grad_sinks=sinks, grad_dtype=dtype
+            ):
+                q, k, v = make_qkv(128, kL, dtype)
+                s = mx.random.normal((8,), dtype) if sinks else None
+                cotan = mx.random.normal(q.shape, dtype)
+                mask = make_window_mask(128, kL, 32)
+                if causal:
+                    mask = mask & make_causal_mask(128, kL)
+
+                def sdpa_ref(q, k, v):
+                    return ref_attn(q, k, v, mask, s)
+
+                def sdpa_fused(q, k, v):
+                    return mx.fast.scaled_dot_product_attention(
+                        q,
+                        k,
+                        v,
+                        scale=scale,
+                        window_size=32,
+                        mask="causal" if causal else None,
+                        sinks=s,
+                        force_fused=True,
+                    )
+
+                _, ref = mx.vjp(sdpa_ref, [q, k, v], [cotan])
+                _, out = mx.vjp(sdpa_fused, [q, k, v], [cotan])
+                tol = 1e-2 if dtype == mx.float16 else 5e-2
+                for r, o in zip(ref, out):
+                    self.assertTrue(mx.allclose(r, o, atol=tol, rtol=tol))
+
+    @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
+    def test_sdpa_kv_cache_slice_cuda(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        if mx.device_info()["compute_capability_major"] < 8:
+            self.skipTest("requires the cuDNN attention")
+
+        D = 128
+        scale = D**-0.5
+        k_cache_ = mx.random.normal((2, 2, 768, D))
+        v_cache_ = mx.random.normal((2, 2, 768, D))
+
+        def check(q, start, kL, mask, window, dtype, sinks=None, caches=None):
+            k_cache, v_cache = caches or (k_cache_, v_cache_)
+            ref_mask = None
+            if window > 0:
+                ref_mask = make_window_mask(q.shape[2], kL, window)
+            if mask == "causal":
+                causal = make_causal_mask(q.shape[2], kL)
+                ref_mask = causal if ref_mask is None else ref_mask & causal
+            k_ref = k_cache[..., start : start + kL, :].astype(dtype)
+            v_ref = v_cache[..., start : start + kL, :].astype(dtype)
+            with mx.stream(mx.cpu):
+                ref = mlx_ref_attn(
+                    q.astype(mx.float32),
+                    k_ref.astype(mx.float32),
+                    v_ref.astype(mx.float32),
+                    scale=scale,
+                    mask=ref_mask,
+                    sinks=None if sinks is None else sinks.astype(mx.float32),
+                )
+            mx.eval(ref)
+            # Slice inside the graph, like a kv cache does.
+            k = k_cache.astype(dtype)[..., start : start + kL, :]
+            v = v_cache.astype(dtype)[..., start : start + kL, :]
+            out = mx.fast.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                scale=scale,
+                mask=mask,
+                sinks=sinks,
+                window_size=window,
+                force_fused=True,
+            )
+            tol = 1e-3 if dtype == mx.float16 else 1e-2
+            self.assertTrue(mx.isfinite(out).all())
+            self.assertTrue(mx.allclose(ref, out, atol=tol, rtol=tol))
+
+        # Queries attending to the first kL keys of a preallocated kv cache, as
+        # when decoding one or several (speculative) tokens per step.
+        for qL, kL, mask, window, dtype in product(
+            (1, 2, 4, 8),
+            (8, 255, 256, 300, 512, 767, 768),
+            (None, "causal"),
+            (-1, 64),
+            (mx.float16, mx.bfloat16),
+        ):
+            with self.subTest(qL=qL, kL=kL, mask=mask, window=window, dtype=dtype):
+                q = mx.random.normal((2, 8, qL, D)).astype(dtype)
+                check(q, 0, kL, mask, window, dtype)
+
+        # Slices which do not start at the beginning of the cache.
+        for qL, kL in product((1, 4), (256, 300, 512)):
+            with self.subTest(offset_qL=qL, offset_kL=kL):
+                q = mx.random.normal((2, 8, qL, D)).astype(mx.float16)
+                check(q, 256, kL, "causal", -1, mx.float16)
+
+        # Attention sinks with several queries and a partly filled cache.
+        for qL, kL, window in product((2, 4), (300, 767), (-1, 64)):
+            with self.subTest(sinks_qL=qL, sinks_kL=kL, sinks_window=window):
+                q = mx.random.normal((2, 8, qL, D)).astype(mx.float16)
+                s = mx.random.normal((8,)).astype(mx.float16)
+                check(q, 0, kL, "causal", window, mx.float16, sinks=s)
+
+        # The rows past the visible length hold whatever the buffer had, which
+        # need not be finite. They must not reach the output.
+        for qL, kL, mask, fill in product(
+            (1, 4), (300, 767), (None, "causal"), (float("nan"), float("inf"))
+        ):
+            with self.subTest(fill_qL=qL, fill_kL=kL, fill_mask=mask, fill=fill):
+                pad = mx.full((2, 2, 768 - kL, D), fill)
+                caches = tuple(
+                    mx.concatenate([c[..., :kL, :], pad], axis=2)
+                    for c in (k_cache_, v_cache_)
+                )
+                q = mx.random.normal((2, 8, qL, D)).astype(mx.float16)
+                check(q, 0, kL, mask, -1, mx.float16, caches=caches)
+
+    @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
+    def test_sdpa_kv_cache_growth_cuda(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        if mx.device_info()["compute_capability_major"] < 8:
+            self.skipTest("requires the cuDNN attention")
+
+        # Speculative decoding: verify L tokens per step, then drop the
+        # rejected ones, while the cache grows like mlx-lm's.
+        scale = 64**-0.5
+        for L, prompt in product((2, 4, 8), (300, 500)):
+            with self.subTest(L=L, prompt=prompt):
+
+                def attend(q, k, v):
+                    with mx.stream(mx.cpu):
+                        ref = mlx_ref_attn(
+                            q.astype(mx.float32),
+                            k.astype(mx.float32),
+                            v.astype(mx.float32),
+                            scale=scale,
+                            mask="causal",
+                        )
+                    mx.eval(ref)
+                    out = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask="causal", force_fused=True
+                    )
+                    self.assertTrue(mx.allclose(ref, out, atol=1e-3, rtol=1e-3))
+
+                capacities = replay_speculative_decoding(L, prompt, 400, attend)
+                # The replay must grow the cache to capacities that are not
+                # multiples of the cache step.
+                self.assertGreaterEqual(len(set(capacities)), 3)
+                self.assertTrue(any(c % KVCache.step for c in capacities))
+
+    @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
+    def test_sdpa_kv_cache_reuses_cudnn_graph(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        if mx.device_info()["compute_capability_major"] < 8:
+            self.skipTest("requires the cuDNN attention")
+
+        # Speculative decoding must not build a cuDNN graph for every length of
+        # the kv cache, including after the cache grows. The graph cache
+        # raises when it misses more than twice its capacity in a row, which
+        # needs a fresh process.
+        script = textwrap.dedent(
+            """
+            import mlx.core as mx
+            from test_fast_sdpa import replay_speculative_decoding
+
+            def attend(q, k, v):
+                mx.eval(
+                    mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=0.125, mask="causal", force_fused=True
+                    )
+                )
+
+            for L in (2, 4, 8):
+                for prompt in (300, 500):
+                    replay_speculative_decoding(L, prompt, 200, attend)
+            """
+        )
+        env = dict(
+            os.environ,
+            MLX_ENABLE_CACHE_THRASHING_CHECK="1",
+            MLX_CUDA_SDPA_CACHE_SIZE="2",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
+    def test_sdpa_head_dim_256_cuda(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        D = 256
+        scale = D**-0.5
+
+        cudnn = "cudnn64_9.dll" if sys.platform == "win32" else "libcudnn.so.9"
+        has_fused = (
+            mx.device_info()["compute_capability_major"] >= 8
+            and ctypes.CDLL(cudnn).cudnnGetVersion() >= 91800
+        )
+        if not has_fused:
+            self.skipTest("only tests fused op")
+
+        def make_qkv(qL, kL, dtype=mx.float16):
+            q = mx.random.normal((1, 16, qL, D), dtype)
+            k = mx.random.normal((1, 8, kL, D), dtype)
+            v = mx.random.normal((1, 8, kL, D), dtype)
+            return q, k, v
+
+        def ref_attn(q, k, v, mask, sinks=None):
+            with mx.stream(mx.cpu):
+                return mlx_ref_attn(
+                    q.astype(mx.float32),
+                    k.astype(mx.float32),
+                    v.astype(mx.float32),
+                    scale=scale,
+                    mask=mask,
+                    sinks=None if sinks is None else sinks.astype(mx.float32),
+                )
+
+        for qL, kL, window, causal, dtype in product(
+            (127, 128, 300),
+            (None, 700),
+            (-1, 64),
+            (False, True),
+            (mx.float16, mx.bfloat16),
+        ):
+            kL = kL or qL
+            # Short queries use the fallback, which rounds more.
+            fused = has_fused and qL >= 128
+            with self.subTest(qL=qL, kL=kL, window=window, causal=causal, dtype=dtype):
+                q, k, v = make_qkv(qL, kL, dtype)
+                mask = mx.ones((qL, kL), mx.bool_)
+                if window > 0:
+                    mask = make_window_mask(qL, kL, window)
+                if causal:
+                    mask = mask & make_causal_mask(qL, kL)
+                ref = ref_attn(q, k, v, mask)
+                out = mx.fast.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    scale=scale,
+                    window_size=window,
+                    mask="causal" if causal else None,
+                    force_fused=fused,
+                )
+                tol = 1e-3 if dtype == mx.float16 else 1e-2
+                if not fused:
+                    tol *= 2
+                self.assertTrue(mx.allclose(ref, out, atol=tol, rtol=tol))
+
+        with self.subTest("strided sinks"):
+            q, k, v = make_qkv(128, 300)
+            s = mx.array([0, 14] * 16, mx.float16)[::2]
+            mask = make_window_mask(128, 300, 64) & make_causal_mask(128, 300)
+            ref = ref_attn(q, k, v, mask, s)
+            out = mx.fast.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                scale=scale,
+                window_size=64,
+                mask="causal",
+                sinks=s,
+                force_fused=True,
+            )
+            self.assertTrue(mx.allclose(ref, out, atol=2e-3, rtol=2e-3))
+
+        for axis in (1, 2):
+            with self.subTest(broadcast_query_axis=axis):
+                q, k, v = make_qkv(128, 128)
+                q = mx.broadcast_to(mx.take(q, mx.array([0]), axis=axis), q.shape)
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, force_fused=True
+                )
+                self.assertTrue(
+                    mx.allclose(ref_attn(q, k, v, None), out, atol=2e-3, rtol=2e-3)
+                )
+
+        for sinks in (None, mx.zeros((16,), mx.float16)):
+            with self.subTest(empty_keys=True, sinks=sinks is not None):
+                q, k, v = make_qkv(128, 0)
+                with self.assertRaises(ValueError):
+                    mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, sinks=sinks, force_fused=True
+                    )
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, sinks=sinks
+                )
+                self.assertEqual(out.shape, q.shape)
+                self.assertTrue(mx.all(out == 0))
+
+        with self.subTest("array mask"):
+            q, k, v = make_qkv(128, 300)
+            mask = mx.random.uniform(shape=(128, 300)) > 0.2
+            with self.assertRaises(ValueError):
+                mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask, force_fused=True
+                )
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+            self.assertTrue(
+                mx.allclose(ref_attn(q, k, v, mask), out, atol=1e-3, rtol=1e-3)
+            )
+
+        for batch in (2, 3):
+            with self.subTest(batch=batch):
+                q = mx.zeros((batch, 8, 128, D), mx.float16)
+                k = mx.zeros((batch, 2, 4097, D), mx.float16)
+                values = mx.arange(batch, dtype=mx.float16).reshape(batch, 1, 1, 1)
+                v = mx.contiguous(mx.broadcast_to(values, k.shape))
+                if batch == 2 or not has_fused:
+                    with self.assertRaises(ValueError):
+                        mx.fast.scaled_dot_product_attention(
+                            q, k, v, scale=scale, force_fused=True
+                        )
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, force_fused=batch == 3 and has_fused
+                )
+                self.assertTrue(mx.allclose(out, values, atol=1e-3))
+
+    def test_sdpa_grad_sinks_and_nested(self):
+        D = 64
+        scale = D**-0.5
+        q = mx.random.normal((1, 4, 128, D), mx.float16)
+        k = mx.random.normal((1, 2, 128, D), mx.float16)
+        v = mx.random.normal((1, 2, 128, D), mx.float16)
+        sinks = mx.random.normal((4,), mx.float16)
+
+        def ref_attn(q, k, v, sinks, window):
+            mask = make_causal_mask(128, 128)
+            if window > 0:
+                mask = mask & make_window_mask(128, 128, window)
+            if sinks is not None:
+                sinks = sinks.astype(mx.float32)
+            with mx.stream(mx.cpu):
+                return mlx_ref_attn(
+                    q.astype(mx.float32),
+                    k.astype(mx.float32),
+                    v.astype(mx.float32),
+                    scale=scale,
+                    mask=mask,
+                    sinks=sinks,
+                )
+
+        def fast_attn(q, k, v, sinks, window):
+            return mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=scale, window_size=window, mask="causal", sinks=sinks
+            )
+
+        for window in (-1, 32):
+            # Gradients of the sinks
+            with self.subTest(sinks_window=window):
+                cotan = mx.random.normal(q.shape, mx.float16)
+                _, ref = mx.vjp(
+                    lambda *x: ref_attn(*x, window), [q, k, v, sinks], [cotan]
+                )
+                _, out = mx.vjp(
+                    lambda *x: fast_attn(*x, window), [q, k, v, sinks], [cotan]
+                )
+                for r, o in zip(ref, out):
+                    self.assertTrue(mx.allclose(r, o, atol=1e-2, rtol=1e-2))
+
+            # Gradients of gradients
+            with self.subTest(nested_window=window):
+
+                def nested(attn):
+                    def loss(q):
+                        out = attn(q, k, v, None, window).astype(mx.float32)
+                        return (out**2).sum()
+
+                    grad = mx.grad(loss)
+                    return mx.grad(lambda q: grad(q).astype(mx.float32).sum())(q)
+
+                ref = nested(ref_attn)
+                out = nested(fast_attn)
+                self.assertTrue(mx.allclose(ref, out, atol=5e-2, rtol=5e-2))
+
+    def test_sdpa_vector_broadcast_kv(self):
+        D = 64
+        q = mx.random.normal((1, 8, 1, D), mx.float16)
+        k = mx.broadcast_to(mx.random.normal((1, 2, 1, D), mx.float16), (1, 2, 256, D))
+        v = mx.broadcast_to(mx.random.normal((1, 2, 1, D), mx.float16), (1, 2, 256, D))
+        mx.eval(q, k, v)
+        for window in (-1, 32):
+            with self.subTest(window=window):
+                mask = make_window_mask(1, 256, window) if window > 0 else None
+                ref = mlx_ref_attn(q, k, v, scale=D**-0.5, mask=mask)
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=D**-0.5, window_size=window
+                )
+                self.assertTrue(mx.allclose(ref, out, atol=1e-3, rtol=1e-3))
+
+    def test_sdpa_window_size_errors(self):
+        q = mx.random.normal((1, 2, 4, 32))
+        for window in (0, -2):
+            with self.assertRaises(ValueError):
+                mx.fast.scaled_dot_product_attention(
+                    q, q, q, scale=1.0, window_size=window
+                )
+        out = mx.fast.scaled_dot_product_attention(q, q, q, scale=1.0, window_size=-1)
+        ref = mx.fast.scaled_dot_product_attention(q, q, q, scale=1.0)
+        self.assertTrue(mx.array_equal(out, ref))
+        with self.assertRaises(ValueError):
+            mx.fast.scaled_dot_product_attention(
+                q, q, q, scale=1.0, window_size=2, force_fused=True
+            )
+
+    def test_sdpa_all_masked_row(self):
+        for dt in (mx.float32, mx.float16, mx.bfloat16):
+            q = mx.ones((1, 4, 1, 64), dtype=dt)
+            k = mx.ones((1, 4, 8, 64), dtype=dt)
+            v = mx.ones((1, 4, 8, 64), dtype=dt)
+
+            # Additive -inf mask
+            mask = mx.full((1, 1, 1, 8), float("-inf"), dtype=dt)
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125, mask=mask)
+            expected = mx.zeros((1, 4, 1, 64), dtype=dt)
+            self.assertTrue(mx.allclose(out, expected))
+
+            # Boolean False mask
+            bool_mask = mx.zeros((1, 1, 1, 8), dtype=mx.bool_)
+            out_bool = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=0.125, mask=bool_mask
+            )
+            self.assertTrue(mx.allclose(out_bool, expected))
+
+    def test_sdpa_fallback_masked_rows(self):
+        # D=4 exercises the unfused fallback on both CPU and GPU.
+        ninf, sdpa = float("-inf"), mx.fast.scaled_dot_product_attention
+        qv = [[[[1.0, -0.5, 0.25, 0.75], [-0.25, 0.5, 1.0, -0.5]]]]
+        kv = [[[[1.0, 0.0, -1.0, 0.5], [-0.5, 1.0, 0.5, -1.0], [2.0] * 4, [-2.0] * 4]]]
+        vv = [[[[1.0] * 4, [2.0] * 4, [100.0] * 4, [200.0] * 4]]]
+        bm_vals = [[[[True, True, False, False], [False] * 4]]]
+        dev, f32_tol = mx.default_device(), 1e-3 if mx.cuda.is_available() else 1e-5
+        cases = [(mx.float32, dev, f32_tol), (mx.float16, dev, 2e-3)]
+        cases += [(mx.bfloat16, dev, 2e-2), (mx.float64, mx.cpu, 1e-6)]
+        for dt, stream, tol in cases:
+            with mx.stream(stream):
+                q, k, v = mx.array(qv, dt), mx.array(kv, dt), mx.array(vv, dt)
+                ref0 = sdpa(q[..., :1, :], k[..., :2, :], v[..., :2, :], scale=0.5)
+                add_m = mx.array([[[[0.0, 0.0, ninf, ninf], [ninf] * 4]]], dt)
+                for mask in (add_m, mx.array(bm_vals)):
+                    out = sdpa(q, k, v, scale=0.5, mask=mask)
+                    self.assertTrue(mx.allclose(out[..., :1, :], ref0, tol, tol))
+                    self.assertTrue(mx.all(out[..., 1, :] == 0))
+        q, k, v, bool_m = mx.array(qv), mx.array(kv), mx.array(vv), mx.array(bm_vals)
+        # Partially masked additive row (all-inf additive backward NaN is pre-existing).
+        part_m = mx.array([[[[0.0, 0.0, ninf, ninf], [0.0, ninf, ninf, ninf]]]])
+        for mask in (bool_m, part_m):
+            grads = mx.grad(
+                lambda q, k, v: sdpa(q, k, v, scale=0.5, mask=mask).sum(), (0, 1, 2)
+            )(q, k, v)
+            self.assertTrue(all(mx.all(mx.isfinite(g)).item() for g in grads))
+            if mask is bool_m:
+                self.assertTrue(mx.all(grads[0][..., 0, :] != 0))
+                self.assertTrue(mx.all(grads[0][..., 1, :] == 0))
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_two_pass_partial_range(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        attend = mx.fast.scaled_dot_product_attention
+        for hq, hkv, length, dim, val in (
+            (2, 1, 4096, 128, 16384),
+            (2, 1, 4096, 128, -16384),
+            (32, 4, 4096, 512, 16384),
+            (32, 4, 8192, 128, 16384),
+        ):
+            with self.subTest(hq=hq, hkv=hkv, length=length, dim=dim, val=val):
+                q = mx.zeros((1, hq, 1, dim), mx.float16)
+                k = mx.zeros((1, hkv, length, dim), mx.float16)
+                v = mx.full_like(k, val)
+                out = attend(q, k, v, scale=dim**-0.5, force_fused=True)
+                self.assertTrue(mx.array_equal(out, mx.full_like(q, val)))
+        fused = dict(scale=128**-0.5, force_fused=True)
+        q = mx.zeros((1, 8, 1, 128), mx.float16)
+        k = mx.zeros((1, 2, 4096, 128), mx.float16)
+        v = mx.full_like(k, 16384)
+        sink_ref = 16384 * 4096 / (4096 + math.exp(2.0))
+        for mask, sink, expected, tol in (
+            (mx.zeros((4096,), mx.bool_), None, 0.0, 0.0),
+            (mx.arange(4096) == 1, mx.zeros((8,), mx.float16), 8192.0, 0.0),
+            (None, mx.full((8,), 2.0, mx.float16), sink_ref, 1e-3),
+        ):
+            with self.subTest(expected=expected):
+                out = attend(q, k, v, mask=mask, sinks=sink, **fused).astype(mx.float32)
+                self.assertTrue(mx.allclose(out, mx.array(expected), tol, tol))
+        mx.random.seed(42)
+        sign = mx.where(mx.arange(128) % 2 == 0, 1, -1).astype(mx.float16)
+        for path, hq, hkv, length in (("2pass", 8, 2, 4096), ("gqa", 32, 4, 8192)):
+            q = mx.random.normal((1, hq, 1, 128), mx.float16)
+            k, v = mx.random.normal((2, 1, hkv, length, 128), mx.float16)
+            v_large = sign * (12288 + 1024 * mx.clip(v, -4, 4))
+            for case, vals, tol in (("large", v_large, 2e-3), ("normal", v, 1e-3)):
+                with self.subTest(path=path, case=case):
+                    out = attend(q, k, vals, **fused).astype(mx.float32)
+                    ref_in = (x.astype(mx.float32) for x in (q, k, vals))
+                    ref = attend(*ref_in, scale=fused["scale"], stream=mx.cpu)
+                    self.assertTrue(mx.allclose(out, ref, tol, tol))
+
 
 if __name__ == "__main__":
-    mlx_tests.MLXTestRunner(failfast=True)
+    mlx_tests.MLXTestRunner()

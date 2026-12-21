@@ -9,6 +9,8 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <limits>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <unordered_set>
@@ -138,12 +140,50 @@ auto py_value_and_grad(
       });
     };
 
+    // Scalar leaves of differentiated arguments become arrays, so that
+    // tree_fill and tree_unflatten can find them. Only rebuild the tree when
+    // there is a scalar. This keeps in-place updates visible to the caller.
+    auto has_scalar = [](nb::handle tree) {
+      bool found = false;
+      tree_visit(tree, [&found](nb::handle obj) {
+        if (PyBool_Check(obj.ptr()) || nb::isinstance<nb::int_>(obj) ||
+            nb::isinstance<nb::float_>(obj)) {
+          found = true;
+        }
+      });
+      return found;
+    };
+    auto promote_scalars = [](nb::handle obj) -> nb::object {
+      if (PyBool_Check(obj.ptr())) {
+        return nb::cast(mx::array(nb::cast<bool>(obj), mx::bool_));
+      }
+      if (nb::isinstance<nb::int_>(obj)) {
+        auto val = nb::cast<int64_t>(obj);
+        auto dtype = (val > std::numeric_limits<int>::max() ||
+                      val < std::numeric_limits<int>::min())
+            ? mx::int64
+            : mx::int32;
+        return nb::cast(mx::array(val, dtype));
+      }
+      if (nb::isinstance<nb::float_>(obj)) {
+        return nb::cast(mx::array(nb::cast<float>(obj), mx::float32));
+      }
+      return nb::borrow<nb::object>(obj);
+    };
+
+    // nb::args is an immutable tuple, so use a mutable list.
+    nb::list py_args(args);
+
     std::vector<int> counts(1, 0);
     std::vector<int> gradient_indices;
     for (int i = 0, j = 0; i < args.size(); ++i) {
       bool needs_grad = (j < argnums.size() && argnums[j] == i);
       auto pre_size = arrays.size();
-      flatten_with_objects(args[i], /* strict = */ needs_grad);
+      if (needs_grad && has_scalar(py_args[i])) {
+        py_args[i] =
+            tree_map(nb::cast<nb::object>(py_args[i]), promote_scalars);
+      }
+      flatten_with_objects(py_args[i], /* strict = */ needs_grad);
       if (needs_grad) {
         auto old_size = gradient_indices.size();
         auto delta_size = arrays.size() - pre_size;
@@ -160,7 +200,12 @@ auto py_value_and_grad(
       bool needs_grad =
           (argnames.find(nb::cast<std::string>(item.first)) != argnames.end());
       auto pre_size = arrays.size();
-      flatten_with_objects(item.second, /* strict = */ needs_grad);
+      nb::object value = nb::cast<nb::object>(item.second);
+      if (needs_grad && has_scalar(value)) {
+        value = tree_map(value, promote_scalars);
+        kwargs[item.first] = value;
+      }
+      flatten_with_objects(value, /* strict = */ needs_grad);
       if (needs_grad) {
         auto old_size = gradient_indices.size();
         auto delta_size = arrays.size() - pre_size;
@@ -180,13 +225,13 @@ auto py_value_and_grad(
     auto value_and_grads = mx::value_and_grad(
         [&fun,
          &array_objects,
-         &args,
+         &py_args,
          &kwargs,
          &py_value_out,
          &error_msg_tag,
          scalar_func_only](const std::vector<mx::array>& a) {
           nb::list tree;
-          tree.append(args);
+          tree.append(py_args);
           tree.append(kwargs);
           tree_fill(tree, a);
 
@@ -271,11 +316,13 @@ auto py_value_and_grad(
 
     // Collect the gradients for the positional arguments
     if (argnums.size() == 1) {
-      positional_grads = tree_unflatten(args[argnums[0]], gradients, counts[0]);
+      positional_grads =
+          tree_unflatten(py_args[argnums[0]], gradients, counts[0]);
     } else if (argnums.size() > 1) {
       nb::list grads_;
       for (int i = 0; i < argnums.size(); i++) {
-        grads_.append(tree_unflatten(args[argnums[i]], gradients, counts[i]));
+        grads_.append(
+            tree_unflatten(py_args[argnums[i]], gradients, counts[i]));
       }
       positional_grads = nb::tuple(grads_);
     } else {
@@ -410,12 +457,54 @@ auto py_vmap(
   };
 }
 
+// Keeps the caches of all threads that traced a compiled function, so the
+// function can be erased from each of them when it is destroyed.
+class CompileCacheList {
+ public:
+  explicit CompileCacheList(std::uintptr_t fun_id) : fun_id_(fun_id) {}
+
+  CompileCacheList(CompileCacheList&& other) {
+    std::vector<mx::detail::CompileCacheWeakPtr> caches;
+    {
+      std::lock_guard lock(other.mtx_);
+      std::swap(caches, other.caches_);
+    }
+    {
+      std::lock_guard lock(mtx_);
+      std::swap(caches, caches_);
+      fun_id_ = other.fun_id_;
+    }
+  }
+
+  ~CompileCacheList() {
+    std::vector<mx::detail::CompileCacheWeakPtr> caches;
+    {
+      std::lock_guard lock(mtx_);
+      std::swap(caches, caches_);
+    }
+    for (const auto& c : caches) {
+      compile_erase(c, fun_id_);
+    }
+  }
+
+  void add(mx::detail::CompileCacheWeakPtr cache) {
+    std::lock_guard lock(mtx_);
+    caches_.push_back(std::move(cache));
+  }
+
+ private:
+  std::uintptr_t fun_id_;
+  std::mutex mtx_;
+  std::vector<mx::detail::CompileCacheWeakPtr> caches_;
+};
+
 struct PyCompiledFun {
   nb::callable fun;
   std::uintptr_t fun_id;
   nb::object captured_inputs;
   nb::object captured_outputs;
   bool shapeless;
+  CompileCacheList caches;
 
   // Data to attach to the compiled function that contains the python output
   // structure and the number of arrays in said structure.
@@ -441,7 +530,8 @@ struct PyCompiledFun {
         fun_id(reinterpret_cast<std::uintptr_t>(fun.ptr())),
         captured_inputs(inputs),
         captured_outputs(outputs),
-        shapeless(shapeless) {}
+        shapeless(shapeless),
+        caches(fun_id) {}
 
   PyCompiledFun(const PyCompiledFun&) = delete;
   PyCompiledFun& operator=(const PyCompiledFun&) = delete;
@@ -451,7 +541,8 @@ struct PyCompiledFun {
         fun_id(reinterpret_cast<std::uintptr_t>(fun.ptr())),
         captured_inputs(std::move(other.captured_inputs)),
         captured_outputs(std::move(other.captured_outputs)),
-        shapeless(other.shapeless) {
+        shapeless(other.shapeless),
+        caches(std::move(other.caches)) {
     other.fun_id = 0;
   };
 
@@ -462,12 +553,13 @@ struct PyCompiledFun {
     // Compilation constants which includes the tree structure of the arguments
     std::vector<uint64_t> constants;
 
-    // Reserve some large primes to signify the presence of an array, a list or
-    // a dict in order to encode the structure of the pytree. We choose primes
-    // to reduce slightly the chances of these numbers occurring by a
+    // Reserve some large primes to signify the presence of an array, a list, a
+    // tuple or a dict in order to encode the structure of the pytree. We choose
+    // primes to reduce slightly the chances of these numbers occurring by a
     // multiplication as values in the constants list.
     constexpr uint64_t array_identifier = 18446744073709551557UL;
     constexpr uint64_t list_identifier = 18446744073709551533UL;
+    constexpr uint64_t tuple_identifier = 18446744073709551437UL;
     constexpr uint64_t dict_identifier = 18446744073709551521UL;
     constexpr uint64_t none_identifier = 10239356951478402889UL;
 
@@ -477,18 +569,21 @@ struct PyCompiledFun {
       if (nb::isinstance<nb::list>(obj)) {
         auto l = nb::cast<nb::list>(obj);
         constants.push_back(list_identifier);
+        constants.push_back(l.size());
         for (int i = 0; i < l.size(); ++i) {
           recurse(l[i]);
         }
       } else if (nb::isinstance<nb::tuple>(obj)) {
         auto l = nb::cast<nb::tuple>(obj);
-        constants.push_back(list_identifier);
+        constants.push_back(tuple_identifier);
+        constants.push_back(l.size());
         for (auto item : obj) {
           recurse(item);
         }
       } else if (nb::isinstance<nb::dict>(obj)) {
         auto d = nb::cast<nb::dict>(obj);
         constants.push_back(dict_identifier);
+        constants.push_back(d.size());
         for (auto item : d) {
           auto r = item.first.attr("__hash__")();
           constants.push_back(nb::cast<int64_t>(r));
@@ -521,6 +616,8 @@ struct PyCompiledFun {
     recurse(kwargs);
     auto compile_fun = [this, &args, &kwargs, num_args](
                            const std::vector<mx::array>& a) {
+      caches.add(mx::detail::compile_cache());
+
       // Put tracers into captured inputs
       std::vector<mx::array> flat_in_captures;
       std::vector<mx::array> trace_captures;
@@ -589,14 +686,6 @@ struct PyCompiledFun {
   ~PyCompiledFun() {
     nb::gil_scoped_acquire gil;
 
-    // The compiled function can be called on any thread, and each call
-    // records its trace in the cache of the calling thread. Erase the key from
-    // every live thread cache, and do it before fun is released so that no
-    // new callable can get this address while a trace for it is still cached.
-    // A moved-from object has fun_id 0 and no traces.
-    if (fun_id != 0) {
-      mx::detail::compile_erase(fun_id);
-    }
     fun.reset();
     captured_inputs.reset();
     captured_outputs.reset();

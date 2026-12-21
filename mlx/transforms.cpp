@@ -1,13 +1,14 @@
 // Copyright © 2023-2024 Apple Inc.
+
 #include <algorithm>
 #include <deque>
 #include <future>
 #include <numeric>
+#include <ranges>
 #include <set>
 #include <sstream>
 #include <stack>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/eval.h"
@@ -21,23 +22,6 @@
 #include "mlx/utils.h"
 
 namespace mlx::core {
-
-static constexpr int MAX_ACTIVE_TASKS = 10;
-
-// At most MLX_MAX_ACTIVE_TASKS (default MAX_ACTIVE_TASKS) tasks in flight.
-// MLX_MAX_ACTIVE_CPU_TASKS=n (n > 0) gives CPU-stream tasks their own limit
-// n, and the first limit then counts GPU command buffers only.
-static bool too_many_active_tasks() {
-  static const int max_tasks =
-      env::get_var("MLX_MAX_ACTIVE_TASKS", MAX_ACTIVE_TASKS);
-  static const int max_cpu_tasks = env::get_var("MLX_MAX_ACTIVE_CPU_TASKS", 0);
-  int n_tasks = scheduler::n_active_tasks();
-  if (max_cpu_tasks <= 0) {
-    return n_tasks > max_tasks;
-  }
-  int n_cpu_tasks = scheduler::n_active_cpu_tasks();
-  return n_tasks - n_cpu_tasks > max_tasks || n_cpu_tasks > max_cpu_tasks;
-}
 
 namespace {
 
@@ -133,12 +117,54 @@ class DegreeMap {
   size_t size_ = 0;
 };
 
-// Create a tracer copy of a primal for use in vjp/jvp. If the primal is a
-// stale Copy from a previous transform call (not an active tracer), peel it
-// off to prevent copy-chain accumulation when containers feed tracers back.
-array make_tracer(const array& p) {
-  auto s = p.has_primitive() ? p.primitive().stream()
-                             : default_stream(default_device());
+#ifndef NDEBUG
+// Throw if a primitive did not set the data of each output.
+void check_outputs_have_data(const array& arr) {
+  for (auto& out : arr.outputs()) {
+    if (!out.data_shared_ptr()) {
+      std::ostringstream msg;
+      msg << "[" << arr.primitive().name() << "] Output with shape "
+          << out.shape() << " has no data after eval.";
+      throw std::runtime_error(msg.str());
+    }
+  }
+}
+#endif
+
+// Get the stream of the first array that has a primitive, else the default.
+StreamOrDevice find_stream(const std::vector<array>& arrays) {
+  for (auto& a : arrays) {
+    if (a.has_primitive()) {
+      return a.primitive().stream();
+    }
+  }
+  return std::monostate{};
+}
+
+StreamOrDevice find_stream(
+    const std::vector<array>& arrays1,
+    const std::vector<array>& arrays2) {
+  auto s = find_stream(arrays1);
+  if (!std::holds_alternative<std::monostate>(s)) {
+    return s;
+  }
+  return find_stream(arrays2);
+}
+
+array make_tracer(const array& p, StreamOrDevice fallback_stream) {
+  // A computed primal only needs its own identity: share its buffer so the
+  // trace adds no node and no stream for it. An active tracer from an enclosing
+  // transform still needs the Copy below to link the traces.
+  if (!p.is_tracer() && !p.has_primitive() && p.is_available()) {
+    array out(p.shape(), p.dtype(), nullptr, {});
+    out.copy_shared_buffer(p);
+    out.set_status(array::Status::available);
+    out.set_tracer(true);
+    return out;
+  }
+  // If the primal is a stale Copy from a previous transform call (not an active
+  // tracer), peel it off to prevent copy-chain accumulation when containers
+  // feed tracers back.
   auto source = p;
   if (!p.is_tracer() && p.has_primitive() && !p.inputs().empty()) {
     auto& prim = p.primitive();
@@ -146,9 +172,24 @@ array make_tracer(const array& p) {
       source = p.inputs()[0];
     }
   }
+  // Create a tracer copy of a primal for use in vjp/jvp.
+  auto s = p.has_primitive() ? StreamOrDevice(p.primitive().stream())
+                             : fallback_stream;
   auto out = copy(source, s);
   out.set_tracer(true);
   return out;
+}
+
+auto get_inputs(auto& a) {
+  size_t count = a.inputs().size();
+  if (a.has_primitive()) {
+    // For CustomTransforms, trailing inputs are outputs.
+    auto& p = a.primitive();
+    if (typeid(p) == typeid(CustomTransforms)) {
+      count -= a.outputs().size();
+    }
+  }
+  return std::views::take(a.inputs(), count);
 }
 
 } // namespace
@@ -177,12 +218,22 @@ std::vector<std::pair<char, char>>& detail::InTracing::trace_stack() {
   static thread_local std::vector<std::pair<char, char>> trace_stack_;
   return trace_stack_;
 }
-thread_local int detail::InTracing::grad_counter{0};
+int& detail::InTracing::grad_counter() {
+  static thread_local int grad_counter_{0};
+  return grad_counter_;
+}
 int& detail::InExportTracing::counter() {
   static thread_local int counter_;
   return counter_;
 }
-thread_local int detail::RetainGraph::tracing_counter{0};
+int& detail::RetainGraph::tracing_counter() {
+  static thread_local int tracing_counter_{0};
+  return tracing_counter_;
+}
+int& detail::InBackward::counter() {
+  static thread_local int counter_{0};
+  return counter_;
+}
 
 array eval_impl(std::vector<array> outputs, bool async) {
   std::deque<array> tape;
@@ -340,7 +391,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
     }
 
     // Build the tape in BFS order with a width limit
-    int max_width = env::bfs_max_width();
+    int max_width = config::get("MLX_BFS_MAX_WIDTH", 20);
     dfs = std::stack<std::pair<std::reference_wrapper<array>, int>>();
     tape.push_back(synchronizer);
     for (int i = 0; !cache.empty() && (i < tape.size() || !dfs.empty());) {
@@ -446,26 +497,19 @@ array eval_impl(std::vector<array> outputs, bool async) {
       }
 
       if (arr.primitive().device() == Device::gpu) {
-        gpu::eval(arr);
+        gpu::eval(arr, needs_fence.contains(arr.id()));
       } else {
         cpu::eval(arr);
       }
 
-      if (too_many_active_tasks() ||
-          (get_active_memory() > get_memory_limit() &&
-           scheduler::n_active_tasks() > 0)) {
-        // Commit any open streams
-        for (auto& s : open_streams) {
-          if (s.device == Device::gpu) {
-            gpu::finalize(s);
-          }
-        }
-        scheduler::wait_for_one();
-        while (get_active_memory() > get_memory_limit() &&
-               scheduler::n_active_tasks() > 0) {
-          scheduler::wait_for_one();
-        }
+#ifndef NDEBUG
+      // The synchronizer has no output data.
+      if (arr.id() != synchronizer.id()) {
+        check_outputs_have_data(arr);
       }
+#endif
+
+      scheduler::wait_for_capacity(open_streams);
 
       auto maybe_update_fence = [&fences, &event_fences, &needs_fence, stream](
                                     const array& a) {
@@ -494,7 +538,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
           // updates, so the CPU stream starts when `a` is ready, not when
           // the buffer is full.
           static const bool eager_commit =
-              env::get_var("MLX_EAGER_FENCE_COMMIT", 0);
+              config::get("MLX_EAGER_FENCE_COMMIT", 0);
           if (eager_commit && nf->second.fast && nf->second.cross_device &&
               stream.device == Device::gpu) {
             gpu::finalize(stream);
@@ -502,27 +546,35 @@ array eval_impl(std::vector<array> outputs, bool async) {
         }
       };
 
-      arr.set_status(array::Status::evaluated);
       // TODO Maybe always want the fence coherent kernel in the same cbuf
       // as the other kernels?
       maybe_update_fence(arr);
       for (auto& sib : arr.siblings()) {
-        sib.set_status(array::Status::evaluated);
         maybe_update_fence(sib);
       }
       if (!arr.is_tracer()) {
         arr.detach();
       }
     }
+
+    // Signal the event in its stream
+    for (auto& s : open_streams) {
+      if (auto e = events.find(s.index); e != events.end()) {
+        e->second.signal(s);
+      }
+      if (s.device == Device::gpu) {
+        gpu::finalize(s);
+      }
+    }
   } catch (...) {
     // A primitive threw from inside its eval (e.g. argument validation in
-    // eval_gpu, or a JIT compile failure). Arrays evaluated earlier in this
-    // tape are already marked evaluated, but their kernels sit in pending
-    // command buffers that only the epilogue below would commit, and events
-    // attached during this eval would never be signaled. Left that way, a
-    // later read of an affected array returns an unwritten buffer or blocks
-    // forever. Signal the events and flush the touched streams, then let the
-    // exception propagate.
+    // eval_gpu, or a JIT compile failure), or signaling or finalizing a stream
+    // failed. Arrays evaluated earlier in this tape are already marked
+    // evaluated, but their kernels sit in pending command buffers that only
+    // the finalize step would commit, and events attached during this eval
+    // would never be signaled. Left that way, a later read of an affected
+    // array returns an unwritten buffer or blocks forever. Signal the events
+    // and flush the touched streams, then let the exception propagate.
     for (auto& [idx, e] : events) {
       try {
         auto es = e.stream();
@@ -548,16 +600,6 @@ array eval_impl(std::vector<array> outputs, bool async) {
       }
     }
     throw;
-  }
-
-  // Signal the event in its stream
-  for (auto& s : open_streams) {
-    if (auto e = events.find(s.index); e != events.end()) {
-      e->second.signal(s);
-    }
-    if (s.device == Device::gpu) {
-      gpu::finalize(s);
-    }
   }
 
   return synchronizer;
@@ -606,9 +648,10 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
   detail::InTracing in_tracing{false, true};
 
   // Make tracers from given primals
+  auto fallback_stream = find_stream(primals, cotans);
   std::vector<array> primals_;
   for (auto& p : primals) {
-    primals_.push_back(make_tracer(p));
+    primals_.push_back(make_tracer(p, fallback_stream));
   }
 
   // Pass tracer primals through the function
@@ -648,8 +691,8 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
 
   // Topologically sort the compute graph, add graph nodes
   // to the tape which need a gradient.
-  std::unordered_set<std::uintptr_t> cache;
-  std::unordered_set<std::uintptr_t> calc_grad;
+  SmallUnorderedSet<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> calc_grad;
   for (int i = 0, j = 0; i < primals_.size(); ++i) {
     auto& primal = primals_[i];
     primal.set_tracer(false);
@@ -674,9 +717,7 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
       cache.insert(s.id());
     }
 
-    for (auto& input : a.inputs()) {
-      recurse(input);
-    }
+    std::ranges::for_each(get_inputs(a), recurse);
 
     // Stop grad
     if (a.has_primitive()) {
@@ -686,7 +727,7 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
     }
 
     // Calculate gradient if any inputs require gradient
-    for (auto& input : a.inputs()) {
+    for (auto& input : get_inputs(a)) {
       if (calc_grad.find(input.id()) != calc_grad.end()) {
         tape.push_back(a);
         calc_grad.insert(a.id());
@@ -698,18 +739,21 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
     }
   };
 
-  for (auto out : outputs) {
-    recurse(out);
-  }
+  std::ranges::for_each(outputs, recurse);
 
   // Run the tape backwards, computing vector-jacobian
   // products for each primitive
+  detail::InBackward in_backward;
   std::unordered_map<std::uintptr_t, array> cotan_map;
   for (auto [out_idx, cotan_idx] : output_cotan_pairs) {
     auto& o = outputs[out_idx];
     auto s = o.has_primitive() ? o.primitive().stream()
                                : default_stream(default_device());
-    cotan_map.insert({o.id(), astype(cotans[cotan_idx], o.dtype(), s)});
+    auto cotan = astype(cotans[cotan_idx], o.dtype(), s);
+    auto [it, inserted] = cotan_map.try_emplace(o.id(), cotan);
+    if (!inserted) {
+      it->second = add(it->second, cotan, s);
+    }
   }
   for (auto it = tape.rbegin(); it != tape.rend(); ++it) {
     auto& a = *it;
@@ -765,8 +809,9 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
         cotan_it != cotan_map.end()) {
       vjps.push_back(cotan_it->second);
     } else {
-      auto s = primal.has_primitive() ? primal.primitive().stream()
-                                      : default_stream(default_device());
+      auto s = primal.has_primitive()
+          ? StreamOrDevice(primal.primitive().stream())
+          : fallback_stream;
       vjps.push_back(zeros_like(primal, s));
     }
   }
@@ -811,16 +856,17 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
     }
   }
 
+  auto fallback_stream = find_stream(primals, tangents);
   std::vector<array> primals_;
   for (auto& p : primals) {
-    primals_.push_back(make_tracer(p));
+    primals_.push_back(make_tracer(p, fallback_stream));
   }
   auto outputs = fun(primals_);
 
   // Topologically sort the compute graph, record outputs
   // in the tape if a gradient is needed.
-  std::unordered_set<std::uintptr_t> cache;
-  std::unordered_set<std::uintptr_t> calc_grad;
+  SmallUnorderedSet<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> calc_grad;
   for (auto& primal : primals_) {
     primal.set_tracer(false);
     calc_grad.insert(primal.id());
@@ -841,9 +887,7 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
       cache.insert(s.id());
     }
 
-    for (auto input : a.inputs()) {
-      recurse(input);
-    }
+    std::ranges::for_each(get_inputs(a), recurse);
 
     // Stop grad
     if (a.has_primitive()) {
@@ -853,7 +897,7 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
     }
 
     // Calculate gradient if any inputs require gradient
-    for (auto& input : a.inputs()) {
+    for (auto& input : get_inputs(a)) {
       if (calc_grad.find(input.id()) != calc_grad.end()) {
         tape.push_back(a);
         calc_grad.insert(a.id());
@@ -865,9 +909,7 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
     }
   };
 
-  for (auto out : outputs) {
-    recurse(out);
-  }
+  std::ranges::for_each(outputs, recurse);
 
   std::unordered_map<std::uintptr_t, array> tan_map;
   for (int i = 0; i < primals_.size(); ++i) {
@@ -1045,8 +1087,8 @@ std::vector<array> vmap_replace(
   }
 
   std::unordered_map<std::uintptr_t, std::pair<array, int>> tmap;
-  std::unordered_set<std::uintptr_t> needs_vmap;
-  std::unordered_set<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> needs_vmap;
+  SmallUnorderedSet<std::uintptr_t> cache;
   for (int i = 0; i < s_inputs.size(); ++i) {
     auto in = s_inputs[i];
     if (in_axes[i] != -1) {
@@ -1073,12 +1115,11 @@ std::vector<array> vmap_replace(
     }
 
     // Recurse on inputs
-    for (auto& input : a.inputs()) {
-      recurse(input);
-    }
+    std::ranges::for_each(get_inputs(a), recurse);
+
     // If any input needs a vmap, then the outputs also need
     // a vmap
-    for (auto& input : a.inputs()) {
+    for (auto& input : get_inputs(a)) {
       if (needs_vmap.find(input.id()) != needs_vmap.end()) {
         tape.push_back(a);
         tape.back().set_tracer(false);
@@ -1127,7 +1168,10 @@ std::vector<array> vmap_replace(
   // in the right place
   std::vector<array> outputs;
   for (int i = 0; i < s_outputs.size(); ++i) {
-    if (auto map_it = tmap.find(s_outputs[i].id()); map_it != tmap.end()) {
+    auto& s_out = s_outputs[i];
+    StreamOrDevice s =
+        s_out.has_primitive() ? s_out.primitive().stream() : StreamOrDevice{};
+    if (auto map_it = tmap.find(s_out.id()); map_it != tmap.end()) {
       auto& [out, vdim] = map_it->second;
       if (vdim != out_axes[i]) {
         if (out_axes[i] >= out.ndim()) {
@@ -1136,14 +1180,14 @@ std::vector<array> vmap_replace(
               << out.ndim() << " dimensions.";
           throw std::invalid_argument(msg.str());
         }
-        out = moveaxis(out, vdim, out_axes[i]);
+        out = moveaxis(out, vdim, out_axes[i], s);
       }
       outputs.push_back(out);
     } else {
       // When the output has no input dependencies
       // use the size of the vmapped axis in the inputs to expand the output
-      array output = expand_dims(s_outputs[i], out_axes[i]);
-      output = repeat(output, vmap_size, out_axes[i]);
+      array output = expand_dims(s_outputs[i], out_axes[i], s);
+      output = repeat(output, vmap_size, out_axes[i], s);
       outputs.push_back(output);
     }
   }
@@ -1212,19 +1256,23 @@ std::function<array(const array&)> vmap(
   return [vfun](const array& a) { return vfun({a})[0]; };
 }
 
-std::function<std::vector<array>(const std::vector<array>&)> custom_function(
+namespace {
+
+std::function<std::vector<array>(const std::vector<array>&)>
+custom_function_impl(
     std::function<std::vector<array>(const std::vector<array>&)> fun,
     std::optional<std::function<std::vector<array>(
         const std::vector<array>&,
         const std::vector<array>&,
-        const std::vector<array>&)>> fun_vjp /* = std::nullopt */,
+        const std::vector<array>&)>> fun_vjp,
     std::optional<std::function<std::vector<array>(
         const std::vector<array>&,
         const std::vector<array>&,
-        const std::vector<int>&)>> fun_jvp /* = std::nullopt */,
+        const std::vector<int>&)>> fun_jvp,
     std::optional<std::function<std::pair<std::vector<array>, std::vector<int>>(
         const std::vector<array>&,
-        const std::vector<int>&)>> fun_vmap /* = std::nullopt */) {
+        const std::vector<int>&)>> fun_vmap,
+    bool synchronize_vjps) {
   if (!fun_vjp.has_value() && !fun_jvp.has_value() && !fun_vmap.has_value()) {
     return fun;
   }
@@ -1232,11 +1280,14 @@ std::function<std::vector<array>(const std::vector<array>&)> custom_function(
   return [fun = std::move(fun),
           fun_vjp = std::move(fun_vjp),
           fun_jvp = std::move(fun_jvp),
-          fun_vmap = std::move(fun_vmap)](const std::vector<array>& args) {
+          fun_vmap = std::move(fun_vmap),
+          synchronize_vjps](const std::vector<array>& args) {
     // Compute the outputs
     auto outputs = fun(args);
+
+    StreamOrDevice s = find_stream(outputs);
     for (auto& out : outputs) {
-      out = stop_gradient(out);
+      out = stop_gradient(out, s);
     }
 
     // Prepare the inputs to the primitive
@@ -1244,11 +1295,6 @@ std::function<std::vector<array>(const std::vector<array>&)> custom_function(
     // pass.
     std::vector<array> inputs = args;
     inputs.insert(inputs.end(), outputs.begin(), outputs.end());
-
-    // Compute the stream. Maybe do it in a smarter way at some point in the
-    // future.
-    Stream s = (outputs[0].has_primitive()) ? outputs[0].primitive().stream()
-                                            : default_stream(default_device());
 
     // Make the output info
     std::vector<Shape> shapes;
@@ -1282,18 +1328,19 @@ std::function<std::vector<array>(const std::vector<array>&)> custom_function(
             //
             // TODO: Use stop_gradient to make full use of argnums and not
             //       waste computation.
-            fun_jvp.value_or([fun](auto primals, auto tangents, auto argnums) {
-              std::vector<array> all_tangents;
-              for (int i = 0, j = 0; i < primals.size(); i++) {
-                if (j < argnums.size() && i == argnums[j]) {
-                  all_tangents.emplace_back(tangents[j++]);
-                } else {
-                  all_tangents.emplace_back(zeros_like(primals[i]));
-                }
-              }
-              auto [__, jvps] = jvp(fun, primals, all_tangents);
-              return jvps;
-            }),
+            fun_jvp.value_or(
+                [fun, s](auto primals, auto tangents, auto argnums) {
+                  std::vector<array> all_tangents;
+                  for (int i = 0, j = 0; i < primals.size(); i++) {
+                    if (j < argnums.size() && i == argnums[j]) {
+                      all_tangents.emplace_back(tangents[j++]);
+                    } else {
+                      all_tangents.emplace_back(zeros_like(primals[i], s));
+                    }
+                  }
+                  auto [__, jvps] = jvp(fun, primals, all_tangents);
+                  return jvps;
+                }),
 
             // Same as above, we use the passed vmap function or we compute it
             // from `fun`. The output axes is selected to be all 0s which again
@@ -1304,9 +1351,33 @@ std::function<std::vector<array>(const std::vector<array>&)> custom_function(
                     -> std::pair<std::vector<array>, std::vector<int>> {
                   std::vector<int> out_axes(out_size, 0);
                   return {vmap(fun, in_axes, out_axes)(inputs), out_axes};
-                })),
+                }),
+            synchronize_vjps),
         inputs);
   };
+}
+
+} // namespace
+
+std::function<std::vector<array>(const std::vector<array>&)> custom_function(
+    std::function<std::vector<array>(const std::vector<array>&)> fun,
+    std::optional<std::function<std::vector<array>(
+        const std::vector<array>&,
+        const std::vector<array>&,
+        const std::vector<array>&)>> fun_vjp /* = std::nullopt */,
+    std::optional<std::function<std::vector<array>(
+        const std::vector<array>&,
+        const std::vector<array>&,
+        const std::vector<int>&)>> fun_jvp /* = std::nullopt */,
+    std::optional<std::function<std::pair<std::vector<array>, std::vector<int>>(
+        const std::vector<array>&,
+        const std::vector<int>&)>> fun_vmap /* = std::nullopt */) {
+  return custom_function_impl(
+      std::move(fun),
+      std::move(fun_vjp),
+      std::move(fun_jvp),
+      std::move(fun_vmap),
+      false);
 }
 
 std::function<std::vector<array>(const std::vector<array>&)> custom_vjp(
@@ -1324,11 +1395,16 @@ std::function<std::vector<array>(const std::vector<array>&)> checkpoint(
                      const std::vector<array>& primals,
                      const std::vector<array>& cotangents,
                      const std::vector<array>& outputs) -> std::vector<array> {
-    auto [__, vjps] = vjp(fun, depends(primals, outputs), cotangents);
+    // Do not recompute before the outputs and the cotangents are available.
+    auto dependencies = outputs;
+    dependencies.insert(
+        dependencies.end(), cotangents.begin(), cotangents.end());
+    auto [__, vjps] = vjp(fun, depends(primals, dependencies), cotangents);
     return vjps;
   };
 
-  return custom_vjp(fun, vjp_fun);
+  return custom_function_impl(
+      std::move(fun), std::move(vjp_fun), std::nullopt, std::nullopt, true);
 }
 
 } // namespace mlx::core

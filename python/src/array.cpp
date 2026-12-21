@@ -206,6 +206,11 @@ void init_array(nb::module_& m) {
       Get information on floating-point types.
       )pbdoc")
       .def(nb::init<mx::Dtype>())
+      .def(
+          "__init__",
+          [](mx::finfo* self, const mx::array& a) {
+            new (self) mx::finfo(a.dtype());
+          })
       .def_ro(
           "bits",
           &mx::finfo::bits,
@@ -248,6 +253,15 @@ void init_array(nb::module_& m) {
       Get information on integer types.
       )pbdoc")
       .def(nb::init<mx::Dtype>())
+      .def(
+          "__init__",
+          [](mx::iinfo* self, const mx::array& a) {
+            new (self) mx::iinfo(a.dtype());
+          })
+      .def_ro(
+          "bits",
+          &mx::iinfo::bits,
+          R"pbdoc(The number of bits occupied by the type.)pbdoc")
       .def_ro(
           "min",
           &mx::iinfo::min,
@@ -520,7 +534,10 @@ void init_array(nb::module_& m) {
                      nb::dtype<mx::bfloat16_t>()),
                   mx::bfloat16));
             } else {
-              new (&arr) mx::array(nd_array_to_mlx(nd, std::nullopt));
+              auto dtype = (val == mx::Dtype::Val::float64)
+                  ? std::optional<mx::Dtype>(mx::float64)
+                  : std::nullopt;
+              new (&arr) mx::array(nd_array_to_mlx(nd, dtype));
             }
           })
       .def(
@@ -1239,7 +1256,23 @@ void init_array(nb::module_& m) {
           "See :func:`any`.")
       .def(
           "moveaxis",
-          &mx::moveaxis,
+          [](const mx::array& a,
+             const std::variant<int, std::vector<int>>& source,
+             const std::variant<int, std::vector<int>>& destination,
+             mx::StreamOrDevice s) {
+            if (std::holds_alternative<int>(source) &&
+                std::holds_alternative<int>(destination)) {
+              return mx::moveaxis(
+                  a, std::get<int>(source), std::get<int>(destination), s);
+            }
+            auto to_vec = [](const std::variant<int, std::vector<int>>& v) {
+              if (auto pv = std::get_if<int>(&v); pv) {
+                return std::vector<int>{*pv};
+              }
+              return std::get<std::vector<int>>(v);
+            };
+            return mx::moveaxis(a, to_vec(source), to_vec(destination), s);
+          },
           "source"_a,
           "destination"_a,
           nb::kw_only(),

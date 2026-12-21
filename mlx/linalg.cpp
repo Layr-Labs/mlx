@@ -59,32 +59,48 @@ inline array l2_norm(
     bool keepdims,
     StreamOrDevice s) {
   if (issubdtype(a.dtype(), complexfloating)) {
-    return sqrt(sum(abs(a, s) * abs(a, s), axis, keepdims, s), s);
+    return sqrt(sum(multiply(abs(a, s), abs(a, s), s), axis, keepdims, s), s);
   } else {
-    return sqrt(sum(square(a, s), axis, keepdims, s), s);
+    auto x = issubdtype(a.dtype(), inexact)
+        ? a
+        : astype(a, at_least_float(a.dtype()), s);
+    return sqrt(sum(square(x, s), axis, keepdims, s), s);
   }
 }
 
-inline array vector_norm(
+array vector_norm(
     const array& a,
-    const double ord,
-    const std::vector<int>& axis,
-    bool keepdims,
-    StreamOrDevice s) {
-  auto dtype = at_least_float(a.dtype());
+    const double ord /* = 2.0 */,
+    const std::optional<std::vector<int>>& axis /* = std::nullopt */,
+    bool keepdims /* = false */,
+    StreamOrDevice s /* = {} */) {
+  std::vector<int> ax;
+  if (!axis) {
+    ax.resize(a.ndim());
+    std::iota(ax.begin(), ax.end(), 0);
+  } else {
+    ax = axis.value();
+  }
+  auto dtype = a.dtype() == complex64 ? float32 : at_least_float(a.dtype());
+  auto x = issubdtype(a.dtype(), inexact) ? a : astype(a, dtype, s);
+
   if (ord == 0.0) {
-    return astype(sum(not_equal(a, array(0), s), axis, keepdims, s), dtype, s);
+    return astype(
+        sum(not_equal(x, array(0, x.dtype()), s), ax, keepdims, s), dtype, s);
   } else if (ord == 1.0) {
-    return astype(sum(abs(a, s), axis, keepdims, s), dtype, s);
+    return sum(abs(x, s), ax, keepdims, s);
   } else if (ord == 2.0) {
-    return l2_norm(a, axis, keepdims, s);
+    return l2_norm(x, ax, keepdims, s);
   } else if (ord == std::numeric_limits<double>::infinity()) {
-    return astype(max(abs(a, s), axis, keepdims, s), dtype, s);
+    if (a.size() == 0) {
+      return sum(abs(x, s), ax, keepdims, s);
+    }
+    return max(abs(x, s), ax, keepdims, s);
   } else if (ord == -std::numeric_limits<double>::infinity()) {
-    return astype(min(abs(a, s), axis, keepdims, s), dtype, s);
+    return min(abs(x, s), ax, keepdims, s);
   } else {
     return power(
-        sum(power(abs(a, s), array(ord, dtype), s), axis, keepdims, s),
+        sum(power(abs(x, s), array(ord, dtype), s), ax, keepdims, s),
         array(1.0 / ord, dtype),
         s);
   }
@@ -96,7 +112,7 @@ inline array matrix_norm(
     const std::vector<int>& axis,
     bool keepdims,
     StreamOrDevice s) {
-  auto dtype = at_least_float(a.dtype());
+  auto dtype = a.dtype() == complex64 ? float32 : at_least_float(a.dtype());
   int row_axis = (axis[0] < 0) ? axis[0] + a.ndim() : axis[0];
   int col_axis = (axis[1] < 0) ? axis[1] + a.ndim() : axis[1];
   if (ord == -1.0) {
@@ -491,8 +507,8 @@ array cross(
   out_shape[axis] = b_2d ? 2 : 3;
   auto b_ = broadcast_to(astype(b, out_type, s), out_shape, s);
 
-  auto a_splits = split(a_, a_2d ? 2 : 3, axis);
-  auto b_splits = split(b_, b_2d ? 2 : 3, axis);
+  auto a_splits = split(a_, a_2d ? 2 : 3, axis, s);
+  auto b_splits = split(b_, b_2d ? 2 : 3, axis, s);
 
   std::vector<array> outputs;
   if (a_2d && b_2d) {

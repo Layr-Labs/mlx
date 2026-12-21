@@ -56,6 +56,7 @@ IBVWrapper::IBVWrapper() {
 
   LOAD_SYMBOL(ibv_query_port, query_port);
   LOAD_SYMBOL(ibv_query_gid, query_gid);
+  LOAD_SYMBOL(ibv_query_qp, query_qp);
   LOAD_SYMBOL(ibv_modify_qp, modify_qp);
   LOAD_SYMBOL(ibv_reg_mr, reg_mr);
   LOAD_SYMBOL(ibv_dereg_mr, dereg_mr);
@@ -92,20 +93,26 @@ SharedBuffer::~SharedBuffer() {
 }
 
 void SharedBuffer::register_to_protection_domain(ibv_pd* protection_domain) {
-  auto [it, inserted] = memory_regions_.insert({protection_domain, nullptr});
-  if (!inserted) {
+  if (memory_regions_.find(protection_domain) != memory_regions_.end()) {
     throw std::runtime_error(
         "[jaccl] Buffer can be registered once per protection domain");
   }
 
-  it->second = ibv().reg_mr(
+  ibv_mr* mr = ibv().reg_mr(
       protection_domain,
       data_,
       num_bytes_,
       IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
           IBV_ACCESS_REMOTE_WRITE);
-  if (!it->second) {
+  if (!mr) {
     throw std::runtime_error("[jaccl] Register memory region failed");
+  }
+
+  try {
+    memory_regions_.emplace(protection_domain, mr);
+  } catch (...) {
+    ibv().dereg_mr(mr);
+    throw;
   }
 }
 
@@ -124,20 +131,58 @@ Connection::Connection(Connection&& c) : Connection(nullptr) {
   std::swap(queue_pair, c.queue_pair);
   std::swap(src, c.src);
   std::swap(source_gid_index, c.source_gid_index);
+  std::swap(failure_, c.failure_);
+  std::swap(empty_polls_, c.empty_polls_);
+  std::swap(stall_start_, c.stall_start_);
+  std::swap(last_query_, c.last_query_);
 }
 
-Connection::~Connection() {
+void Connection::destroy_queues() {
   if (queue_pair != nullptr) {
     ibv().destroy_qp(queue_pair);
+    queue_pair = nullptr;
   }
   if (completion_queue != nullptr) {
     ibv().destroy_cq(completion_queue);
+    completion_queue = nullptr;
   }
+}
+
+Connection::~Connection() {
+  destroy_queues();
   if (protection_domain != nullptr) {
     ibv().dealloc_pd(protection_domain);
   }
   if (ctx != nullptr) {
     ibv().close_device(ctx);
+  }
+}
+
+void Connection::check_stalled() const {
+  throw_if_failed();
+  auto now = std::chrono::steady_clock::now();
+  if (empty_polls_ == STALL_CHECK_POLLS) {
+    stall_start_ = last_query_ = now;
+  } else if (now - last_query_ >= STALL_QUERY_INTERVAL) {
+    last_query_ = now;
+    check_queue_pair();
+  }
+}
+
+void Connection::check_stall_end() const {
+  if (std::chrono::steady_clock::now() - stall_start_ >= STALL_WAKE_QUERY) {
+    check_queue_pair();
+  }
+}
+
+void Connection::check_queue_pair() const {
+  ibv_qp_attr attr = {};
+  ibv_qp_init_attr init_attr = {};
+  if (ibv().query_qp(queue_pair, &attr, IBV_QP_STATE, &init_attr)) {
+    return;
+  }
+  if (attr.qp_state == IBV_QPS_ERR || attr.qp_state == IBV_QPS_SQE) {
+    fail("Queue pair is in error state");
   }
 }
 

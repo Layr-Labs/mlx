@@ -4,8 +4,10 @@
 
 #include <atomic>
 #include <queue>
+#include <set>
 #include <shared_mutex>
 #include <unordered_map>
+#include <utility>
 
 #include "mlx/api.h"
 #include "mlx/backend/gpu/eval.h"
@@ -33,54 +35,35 @@ class MLX_API Scheduler {
   void signal_event(Stream s, Event event, std::function<void(Event&)> task);
   void check_error(Stream s);
 
-  void notify_new_task(const Stream& stream) {
-    {
-      std::lock_guard<std::mutex> lk(mtx);
-      n_active_tasks_++;
-      n_active_cpu_tasks_ += stream.device.type == Device::cpu;
-    }
-    completion_cv.notify_all();
-  }
-
-  void notify_task_completion(const Stream& stream) {
-    {
-      std::lock_guard<std::mutex> lk(mtx);
-      n_active_tasks_--;
-      n_active_cpu_tasks_ -= stream.device.type == Device::cpu;
-    }
-    completion_cv.notify_all();
-  }
-
-  int n_active_tasks() const {
-    return n_active_tasks_;
-  }
-
-  // The active tasks of CPU streams; they are also in n_active_tasks().
-  int n_active_cpu_tasks() const {
-    return n_active_cpu_tasks_;
-  }
-
-  void wait_for_one() {
-    std::unique_lock<std::mutex> lk(mtx);
-    int n_tasks_old = n_active_tasks();
-    if (n_tasks_old > 1) {
-      completion_cv.wait(lk, [this, n_tasks_old] {
-        return this->n_active_tasks() < n_tasks_old;
-      });
-    }
-  }
+  // Block the caller when too many tasks or too much memory is in flight.
+  // Commits the GPU streams in open_streams first so that tasks can finish.
+  void wait_for_capacity(const std::set<Stream>& open_streams);
 
  private:
   friend Stream mlx::core::new_stream(Device d);
+  friend class ActiveTask;
+
+  void notify_new_task(const Stream& stream) {
+    if (stream.device.type == Device::cpu) {
+      n_active_cpu_tasks_.fetch_add(1);
+    }
+    n_active_tasks_.fetch_add(1);
+  }
+
+  void notify_task_completion(const Stream& stream) {
+    if (stream.device.type == Device::cpu) {
+      n_active_cpu_tasks_.fetch_sub(1);
+    }
+    n_active_tasks_.fetch_sub(1);
+    n_active_tasks_.notify_all();
+  }
 
   StreamThread& get_thread(Stream s);
 
-  int n_active_tasks_{0};
-  int n_active_cpu_tasks_{0};
+  std::atomic<int> n_active_cpu_tasks_{0};
+  std::atomic<int> n_active_tasks_{0};
   std::unordered_map<int, std::unique_ptr<StreamThread>> threads_;
   std::shared_mutex threads_mtx_;
-  std::condition_variable completion_cv;
-  std::mutex mtx;
 };
 
 MLX_API Scheduler& scheduler();
@@ -117,24 +100,32 @@ class MLX_API DeferStreamErrors {
   DeferStreamErrors& operator=(const DeferStreamErrors&) = delete;
 };
 
-inline int n_active_tasks() {
-  return scheduler().n_active_tasks();
+inline void wait_for_capacity(const std::set<Stream>& open_streams) {
+  scheduler().wait_for_capacity(open_streams);
 }
 
-inline int n_active_cpu_tasks() {
-  return scheduler().n_active_cpu_tasks();
-}
+// Counts as an active task until done() is called or it is destroyed, so a
+// task that fails before it is queued does not stay active.
+class ActiveTask {
+ public:
+  explicit ActiveTask(Stream stream) : stream_(stream) {
+    scheduler().notify_new_task(stream_);
+  }
+  ActiveTask(const ActiveTask&) = delete;
+  ActiveTask& operator=(const ActiveTask&) = delete;
+  ~ActiveTask() {
+    done();
+  }
 
-inline void notify_new_task(const Stream& stream) {
-  scheduler().notify_new_task(stream);
-}
+  void done() {
+    if (!std::exchange(done_, true)) {
+      scheduler().notify_task_completion(stream_);
+    }
+  }
 
-inline void notify_task_completion(const Stream& stream) {
-  scheduler().notify_task_completion(stream);
-}
-
-inline void wait_for_one() {
-  scheduler().wait_for_one();
-}
+ private:
+  Stream stream_;
+  bool done_{false};
+};
 
 } // namespace mlx::core::scheduler

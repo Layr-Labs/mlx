@@ -35,7 +35,7 @@ inline int max_unfold_rows(metal::Device& d, size_t row_bytes, int total_rows) {
   size_t max_buffer = d.mtl_device()->maxBufferLength();
   size_t max_rows = row_bytes == 0 ? total_rows : max_buffer / row_bytes;
   // Force a smaller tile (tests, or to bound the unfold buffer further).
-  if (int forced = env::get_var("MLX_CONV_UNFOLD_TILE_ROWS", 0); forced > 0) {
+  if (int forced = config::get("MLX_CONV_UNFOLD_TILE_ROWS", 0); forced > 0) {
     max_rows = std::min(max_rows, static_cast<size_t>(forced));
   }
   if (max_rows == 0) {
@@ -49,12 +49,9 @@ inline int max_unfold_rows(metal::Device& d, size_t row_bytes, int total_rows) {
 }
 
 inline auto winograd_padded_size(const MLXConvParams<2>& conv_params) {
-  int64_t pad_h = static_cast<int64_t>(conv_params.iS[0]) +
-      2 * static_cast<int64_t>(conv_params.pad[0]);
-  int64_t pad_w = static_cast<int64_t>(conv_params.iS[1]) +
-      2 * static_cast<int64_t>(conv_params.pad[1]);
-  int padded_h = safe_cast(6 * ceildiv(pad_h - 2, 6) + 2, "conv");
-  int padded_w = safe_cast(6 * ceildiv(pad_w - 2, 6) + 2, "conv");
+  // pad has only the low padding, so size the buffer from the output tiles.
+  int padded_h = safe_cast(6 * ceildiv(conv_params.oS[0], 6) + 2, "conv");
+  int padded_w = safe_cast(6 * ceildiv(conv_params.oS[1], 6) + 2, "conv");
   return std::make_tuple(padded_h, padded_w);
 }
 
@@ -72,7 +69,7 @@ inline int winograd_batch_step(
 
   // Limit of maximum memory can be used for the step.
   size_t working_set = d.mtl_device()->recommendedMaxWorkingSetSize();
-  if (int env_ws = env::get_var("MLX_CONV_WINOGRAD_WORKING_SET", 0);
+  if (int env_ws = config::get("MLX_CONV_WINOGRAD_WORKING_SET", 0);
       env_ws > 0) {
     working_set = env_ws;
   }
@@ -96,8 +93,7 @@ inline int winograd_batch_step(
           (conv_params.C + conv_params.O) * itemsize;
   auto max_n = static_cast<int64_t>(budget / bytes_per_n);
   int safe_n = static_cast<int>(std::min<int64_t>(max_n, total_n));
-  if (int forced = env::get_var("MLX_CONV_WINOGRAD_TILE_BATCH", 0);
-      forced > 0) {
+  if (int forced = config::get("MLX_CONV_WINOGRAD_TILE_BATCH", 0); forced > 0) {
     return std::min(forced, safe_n);
   }
 
@@ -230,7 +226,8 @@ void explicit_gemm_conv_group_ND_gpu(
   // Prepare unfolding kernel
   std::string kname;
   kname.reserve(32);
-  concatenate(kname, "naive_unfold_transpose_nd_", type_to_name(in), "_", N);
+  concatenate(kname, "naive_unfold_transpose_nd_", type_to_name(in), '_', N);
+
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = d.get_kernel(kname);
 
@@ -407,24 +404,17 @@ void implicit_gemm_conv_2D_gpu(
   // Determine kernel
   std::string kname;
   kname.reserve(64);
+
+  // clang-format off
   concatenate(
       kname,
       "implicit_gemm_conv_2d_",
       type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn,
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn,
       "_channel_",
       n_channel_specialization ? std::to_string(n_channel_specialization) : "l",
-      "_filter_",
-      small_filter ? 's' : 'l');
+      "_filter_", small_filter ? 's' : 'l'); // clang-format on
 
   // Encode and dispatch kernel
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -591,20 +581,15 @@ void implicit_gemm_conv_2D_general_gpu(
   // Determine kernel
   std::string kname;
   kname.reserve(64);
+
+  // clang-format off
   concatenate(
       kname,
       "implicit_gemm_conv_2d_general_",
       type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
+
   std::string hash_name;
   hash_name.reserve(64);
   concatenate(hash_name, kname, "_alC_", align_C);
@@ -723,22 +708,15 @@ void implicit_gemm_conv_3D_gpu(
   // Determine kernel
   std::string kname;
   kname.reserve(64);
+
+  // clang-format off
   concatenate(
       kname,
       "implicit_gemm_conv_3d_",
       type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn,
-      "_filter_",
-      small_filter ? 's' : 'l');
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn, 
+      "_filter_", small_filter ? 's' : 'l'); // clang-format on
 
   // Encode and dispatch kernel
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -811,8 +789,14 @@ void pad_and_slice_conv_3D_gpu(
   implicit_gemm_conv_3D_gpu(s, d, in, wt, intermediate, new_params);
 
   // Slice out
+  auto [_, row_contiguous, col_contiguous] =
+      check_contiguity(out.shape(), intermediate.strides());
+  bool contiguous = row_contiguous || col_contiguous;
   out.copy_shared_buffer(
-      intermediate, intermediate.strides(), {0}, intermediate.data_size());
+      intermediate,
+      intermediate.strides(),
+      {contiguous, row_contiguous, col_contiguous},
+      contiguous ? out.size() : intermediate.data_size());
 }
 
 void conv_2D_gpu(
@@ -974,7 +958,7 @@ void stride_two_conv_transpose_3D_gpu(
     array phase_out({M, O}, out.dtype(), nullptr, {});
     phase_out.set_data(allocator::malloc(phase_out.nbytes()));
 
-    std::vector<array> gemm_copies = {in_matrix, wt_phase};
+    std::vector<array> gemm_copies;
     steel_matmul(
         s,
         d,
@@ -1018,7 +1002,6 @@ void stride_two_conv_transpose_3D_gpu(
     copy_gpu_inplace(phase_out_nd, out_phase_view, CopyType::GeneralGeneral, s);
     copies.push_back(phase_out);
     copies.push_back(phase_out_nd);
-    copies.push_back(out_phase_view);
   }
 }
 
@@ -1057,12 +1040,13 @@ void dispatch_conv_3D_gpu(
         s, d, in, wt, out, conv_params, copies);
   }
 
-  // Decompose 3D conv to per-frame 2D convs
+  // Decompose 3D conv to per-frame 2D convs when there is no depth padding.
+  // pad has only the low padding, so check the output depth.
   constexpr int kSmallKdLimit3D = 7;
   if (is_idil_one && mod16_channels && conv_params.groups == 1 &&
       conv_params.N == 1 && conv_params.wS[0] <= kSmallKdLimit3D &&
       conv_params.str[0] == 1 && conv_params.kdil[0] == 1 &&
-      conv_params.pad[0] == 0) {
+      conv_params.oS[0] == conv_params.iS[0] - conv_params.wS[0] + 1) {
     return small_kd_conv_3D_gpu(s, d, in, wt, out, conv_params, copies);
   }
 
@@ -1106,12 +1090,13 @@ void winograd_conv_2D_gpu(
     int bo = 4;
     std::string kname;
     kname.reserve(32);
+    // clang-format off
     concatenate(
         kname,
         "winograd_conv_2d_weight_transform_",
         type_to_name(out),
-        "_bc",
-        bc);
+        "_bc", bc); // clang-format on
+
     auto& compute_encoder = metal::get_command_encoder(s);
     auto kernel = d.get_kernel(kname);
     compute_encoder.set_compute_pipeline_state(kernel);
@@ -1227,12 +1212,14 @@ void winograd_conv_2D_gpu(
       int wn = 2;
       std::string kname;
       kname.reserve(32);
+
+      // clang-format off
       concatenate(
           kname,
           "winograd_conv_2d_input_transform_",
           type_to_name(out),
-          "_bc",
-          bc);
+          "_bc", bc); // clang-format on
+
       auto& compute_encoder = metal::get_command_encoder(s);
       auto kernel = d.get_kernel(kname);
       compute_encoder.set_compute_pipeline_state(kernel);
@@ -1289,12 +1276,14 @@ void winograd_conv_2D_gpu(
       int wn = 2;
       std::string kname;
       kname.reserve(32);
+
+      // clang-format off
       concatenate(
           kname,
           "winograd_conv_2d_output_transform_",
           type_to_name(out),
-          "_bo",
-          bc);
+          "_bo", bc); // clang-format on
+
       auto& compute_encoder = metal::get_command_encoder(s);
       auto kernel = d.get_kernel(kname);
       compute_encoder.set_compute_pipeline_state(kernel);
@@ -1452,7 +1441,7 @@ void dispatch_conv_2D_gpu(
   if (!conv_params.flip && is_stride_one && is_kdil_one && is_idil_one &&
       conv_params.wS[0] == 3 && conv_params.wS[1] == 3 &&
       conv_params.C % 32 == 0 && conv_params.O % 32 == 0 && inp_large &&
-      channels_large && env::get_var("MLX_CONV_WINOGRAD", 1)) {
+      channels_large && config::get("MLX_CONV_WINOGRAD", 1)) {
     // Only use winograd conv when having enough memory.
     if (int n_step = winograd_batch_step(d, in, conv_params); n_step > 0) {
       return winograd_conv_2D_gpu(
@@ -1495,8 +1484,11 @@ void depthwise_conv_1D_gpu(
     metal::Device& d,
     const array& in,
     const array& wt,
-    array& out) {
-  bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
+    array& out,
+    int padding,
+    bool flip) {
+  bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX ||
+      out.size() > INT32_MAX;
   std::string base_name;
   base_name.reserve(32);
   concatenate(
@@ -1510,6 +1502,7 @@ void depthwise_conv_1D_gpu(
   compute_encoder.set_compute_pipeline_state(kernel);
 
   auto B = in.shape(0);
+  auto L = in.shape(1);
   auto Tout = out.shape(1);
   auto D = in.shape(2);
   auto K = wt.shape(1);
@@ -1530,6 +1523,9 @@ void depthwise_conv_1D_gpu(
   }
 
   compute_encoder.set_bytes(K, 4);
+  compute_encoder.set_bytes(L, 5);
+  compute_encoder.set_bytes(padding, 6);
+  compute_encoder.set_bytes(flip, 7);
   auto group_dims = get_block_dims(D, Tout, B);
   MTL::Size grid_dims = MTL::Size(D, Tout, B);
 
@@ -1557,10 +1553,13 @@ void conv_1D_gpu(
   bool is_idil_one = in_dilation[0] == 1;
   int C = in.shape(2);
   int O = wt.shape(0);
-  // Fast path for fully separable 1D convolution
+  // Fast path for fully separable 1D convolution. A kernel longer than the
+  // output (e.g. a batch-1 weight gradient) is faster with the grouped GEMM.
+  int K = wt.shape(1);
   if (is_idil_one && (groups == C) && groups == O && wt_strides[0] == 1 &&
-      wt_dilation[0] == 1 && padding[0] == 0 && !flip) {
-    depthwise_conv_1D_gpu(s, d, in, wt, out);
+      wt_dilation[0] == 1 &&
+      ((padding[0] == 0 && !flip) || K <= out.shape(1))) {
+    depthwise_conv_1D_gpu(s, d, in, wt, out, padding[0], flip);
     return;
   }
 
@@ -1753,6 +1752,19 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   // Some shortcuts for brevity
   const array& in = inputs[0];
   const array& wt = inputs[1];
+
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    return;
+  }
+
+  // Return 0s if either input is empty
+  if (in.size() == 0 || wt.size() == 0) {
+    array zero = array(0, out.dtype());
+    fill_gpu(zero, out, s);
+    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    return;
+  }
 
   // 3D conv
   if (out.ndim() == 5) {

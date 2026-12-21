@@ -31,6 +31,7 @@ bool fast::ScaledDotProductAttention::use_fallback(
     bool has_arr_mask,
     bool do_causal,
     bool has_sinks,
+    int window_size,
     bool is_training,
     bool output_logsumexp,
     bool force_fused,
@@ -54,20 +55,20 @@ bool fast::ScaledDotProductAttention::supports_bool_mask() {
 }
 
 bool fast::GatedDeltaUpdate::use_fallback(
-    const int Hk,
-    const int Dk,
-    const int Hv,
-    const int Dv,
-    const bool has_mask,
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
+    bool has_mask,
     Stream s) {
   return true;
 }
 
 bool fast::GatedDeltaUpdateVJP::use_fallback(
-    const int Hk,
-    const int Dk,
-    const int Hv,
-    const int Dv,
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
     Stream s) {
   return true;
 }
@@ -128,6 +129,7 @@ NO_GPU(GatherQMM)
 NO_GPU(GatherQQMM)
 NO_GPU(Greater)
 NO_GPU(GreaterEqual)
+NO_GPU(GroupedMM)
 NO_GPU(Hadamard)
 NO_GPU(Imag)
 NO_GPU(Less)
@@ -166,6 +168,7 @@ NO_GPU(Select)
 NO_GPU(SegmentedMM)
 NO_GPU(Sigmoid)
 NO_GPU(Sign)
+NO_GPU(SignBit)
 NO_GPU(Sin)
 NO_GPU(Sinh)
 NO_GPU(Slice)

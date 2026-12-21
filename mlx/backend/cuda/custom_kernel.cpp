@@ -1,4 +1,4 @@
-// Copyright © 2025 Apple Inc.
+// Copyright © 2025-2026 Apple Inc.
 
 #include <iostream>
 
@@ -22,29 +22,6 @@ constexpr const char* default_header = R"(
 #include <cooperative_groups.h>
 
 )";
-
-std::string template_arguments_hash(
-    const std::vector<std::pair<std::string, TemplateArg>>& template_args) {
-  if (template_args.empty()) {
-    return "";
-  }
-
-  std::string hash;
-  hash.reserve(512);
-
-  for (const auto& [name, arg] : template_args) {
-    if (std::holds_alternative<int>(arg)) {
-      hash += fmt::format("_{}", std::get<int>(arg));
-    } else if (std::holds_alternative<bool>(arg)) {
-      hash += (std::get<bool>(arg)) ? "_t" : "_f";
-    } else if (std::holds_alternative<Dtype>(arg)) {
-      hash += "_";
-      hash += get_type_string(std::get<Dtype>(arg));
-    }
-  }
-
-  return hash;
-}
 
 std::string build_kernel(
     const std::string& func_name,
@@ -161,7 +138,9 @@ CustomKernelFunction cuda_kernel(
     shape_infos.push_back(shape_info);
   }
 
-  return [=, shape_infos = std::move(shape_infos)](
+  return [=,
+          cache = std::make_shared<GeneratedSourceCache>(),
+          shape_infos = std::move(shape_infos)](
              const std::vector<array>& inputs,
              const std::vector<Shape>& output_shapes,
              const std::vector<Dtype>& output_dtypes,
@@ -201,22 +180,25 @@ CustomKernelFunction cuda_kernel(
 
     std::string kernel_name =
         "custom_kernel_" + name + template_arguments_hash(template_args);
-    std::string kernel_source = build_kernel(
-        kernel_name,
-        header,
-        source,
-        input_names,
-        inputs,
-        output_names,
-        output_dtypes,
-        template_args,
-        shape_infos);
+
+    const auto& kernel_source = cache->get(kernel_name, [&] {
+      return build_kernel(
+          kernel_name,
+          header,
+          source,
+          input_names,
+          inputs,
+          output_names,
+          output_dtypes,
+          template_args,
+          shape_infos);
+    });
 
     if (verbose) {
       std::cout << "Generated source code for `" << kernel_name
                 << "`:" << std::endl
                 << "```" << std::endl
-                << kernel_source << std::endl
+                << kernel_source.first << std::endl
                 << "```" << std::endl;
     }
 
@@ -226,7 +208,7 @@ CustomKernelFunction cuda_kernel(
         std::make_shared<CustomKernel>(
             s,
             std::move(kernel_name),
-            std::move(kernel_source),
+            kernel_source.first,
             grid,
             threadgroup,
             shape_infos,
@@ -313,6 +295,11 @@ void CustomKernel::eval_gpu(
   const std::string& source = source_->source;
   std::string module_name =
       fmt::format("{}_{:x}", name_, std::hash<std::string>{}(source));
+  bool use_disk_cache =
+      !is_precompiled_ && config::get("MLX_CUDA_CACHE_CUSTOM_KERNELS", false);
+  if (use_disk_cache) {
+    module_name += "_" + cu::jit_cache_signature(encoder.device());
+  }
   cu::JitModule& mod = cu::get_jit_module(
       encoder.device(),
       module_name,
@@ -320,7 +307,7 @@ void CustomKernel::eval_gpu(
         return std::make_tuple(
             is_precompiled_, source, std::vector{kernel_name});
       },
-      false);
+      use_disk_cache);
 
   // Make the arguments
   cu::KernelArgs args;

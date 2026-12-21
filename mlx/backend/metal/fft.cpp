@@ -1,4 +1,5 @@
-// Copyright © 2024 Apple Inc.
+// Copyright © 2024-2026 Apple Inc.
+#include <algorithm>
 #include <cassert>
 #include <complex>
 #include <map>
@@ -540,6 +541,7 @@ void fft_op(
   auto& d = metal::device(s.device);
   auto& compute_encoder = metal::get_command_encoder(s);
 
+  // Trivial skip
   size_t n = out.dtype() == float32 ? out.shape(axis) : in.shape(axis);
   if (n == 1) {
     if (in.dtype() == out.dtype()) {
@@ -555,27 +557,69 @@ void fft_op(
     n = four_step_params.first_step ? four_step_params.n1 : four_step_params.n2;
   }
 
-  // Make sure that the array is contiguous and has stride 1 in the FFT dim
   std::vector<array> copies;
-  auto check_input = [&axis, &copies, &s](const array& x) {
-    // TODO: Pass the strides to the kernel so
-    // we can avoid the copy when x is not contiguous.
-    bool no_copy = x.strides()[axis] == 1 &&
+
+  // Make plan
+  auto plan = plan_fft(n);
+
+  // The four step makes copies anyway
+  if (plan.four_step) {
+    four_step_fft(in, out, axis, inverse, real, plan, copies, s, inplace);
+    compute_encoder.add_temporaries(std::move(copies));
+    return;
+  }
+
+  // Helper lambdas
+  auto is_contiguous_fft = [&axis](const array& x) {
+    return x.strides()[axis] == 1 &&
         (x.flags().row_contiguous || x.flags().col_contiguous);
-    if (no_copy) {
+  };
+
+  // Find axis ordering by strides
+  auto stride_order = [](const array& x) {
+    Shape order(x.ndim());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&x](int l, int r) {
+      return std::abs(x.strides()[l]) > std::abs(x.strides()[r]);
+    });
+    return order;
+  };
+
+  // Dense strides with a stride 1 axis and the other axes in the given order
+  auto axis_dense_strides = [&axis](const Shape& shape, const Shape& order) {
+    Strides strides(shape.size());
+    strides[axis] = 1;
+    int64_t stride = shape[axis];
+    for (int i = shape.size() - 1; i >= 0; i--) {
+      if (order[i] != static_cast<int>(axis)) {
+        strides[order[i]] = stride;
+        stride *= shape[order[i]];
+      }
+    }
+    return strides;
+  };
+
+  // TODO: Pass the strides to the kernel so we can avoid the copy
+  // when x is not contiguous in other paths
+
+  // Rader and stockham can now take strides
+  const bool do_strided_load = !inplace && plan.bluestein_n < 0 &&
+      !four_step_params.required && !is_contiguous_fft(in);
+
+  // Make sure that the array is contiguous and has stride 1 in the FFT dim
+  auto check_input = [&axis,
+                      &copies,
+                      &is_contiguous_fft,
+                      &stride_order,
+                      &axis_dense_strides,
+                      &s](const array& x) {
+    if (is_contiguous_fft(x)) {
       return x;
     } else {
       array x_copy(x.shape(), x.dtype(), nullptr, {});
-      Strides strides;
-      int64_t cur_stride = x.shape(axis);
-      for (int a = 0; a < x.ndim(); a++) {
-        if (a == axis) {
-          strides.push_back(1);
-        } else {
-          strides.push_back(cur_stride);
-          cur_stride *= x.shape(a);
-        }
-      }
+
+      auto inp_order = stride_order(x);
+      auto strides = axis_dense_strides(x.shape(), inp_order);
 
       auto flags = x.flags();
       auto [data_size, is_row_contiguous, is_col_contiguous] =
@@ -591,35 +635,71 @@ void fft_op(
       return x_copy;
     }
   };
-  const array& in_contiguous = check_input(in);
+
+  // If we are directly reading strided, we do not need to check
+  const array& in_contiguous = do_strided_load ? in : check_input(in);
 
   // real to complex: n -> (n/2)+1
   // complex to real: (n/2)+1 -> n
+
+  Shape order;
   auto out_strides = in_contiguous.strides();
   size_t out_data_size = in_contiguous.data_size();
-  if (in.shape(axis) != out.shape(axis)) {
-    for (int i = 0; i < out_strides.size(); i++) {
-      if (out_strides[i] != 1) {
-        out_strides[i] = out_strides[i] / in.shape(axis) * out.shape(axis);
-      }
-    }
-    out_data_size = out_data_size / in.shape(axis) * out.shape(axis);
-  }
+  auto out_flags = in_contiguous.flags();
 
-  auto plan = plan_fft(n);
-  if (plan.four_step) {
-    four_step_fft(in, out, axis, inverse, real, plan, copies, s, inplace);
-    compute_encoder.add_temporaries(std::move(copies));
-    return;
+  // Regular path, we build output strides based on input strides / shapes
+  if (!do_strided_load) {
+    if (in.shape(axis) != out.shape(axis)) {
+      for (int i = 0; i < out_strides.size(); i++) {
+        if (out_strides[i] != 1) {
+          out_strides[i] = out_strides[i] / in.shape(axis) * out.shape(axis);
+        }
+      }
+      out_data_size = out_data_size / in.shape(axis) * out.shape(axis);
+    }
+  } else {
+    // We generate output strides based on output shape
+    order = stride_order(in);
+    out_strides = axis_dense_strides(out.shape(), order);
+    out_data_size = out.size();
+
+    auto [_, is_row_contiguous, is_col_contiguous] =
+        check_contiguity(out.shape(), out_strides);
+    out_flags.contiguous = true;
+    out_flags.row_contiguous = is_row_contiguous;
+    out_flags.col_contiguous = is_col_contiguous;
   }
 
   // TODO: allow donation here
   if (!inplace) {
     out.set_data(
-        allocator::malloc(out.nbytes()),
-        out_data_size,
-        out_strides,
-        in_contiguous.flags());
+        allocator::malloc(out.nbytes()), out_data_size, out_strides, out_flags);
+  } else {
+    // Reuse the buffer with this step's layout.
+    out.copy_shared_buffer(out, out_strides, out_flags, out_data_size);
+  }
+
+  // Collapse input batches
+  Shape in_batch_adjusted;
+  Strides in_strides_adjusted;
+  int batch_ndim = 0;
+
+  if (do_strided_load) {
+    Shape shape;
+    Strides batch_strides;
+    for (int a : order) {
+      if (a != static_cast<int>(axis)) {
+        shape.push_back(in.shape(a));
+        batch_strides.push_back(in.strides()[a]);
+      }
+    }
+    auto [collapsed_shape, collapsed_strides] =
+        collapse_contiguous_dims(shape, batch_strides);
+    in_batch_adjusted = std::move(collapsed_shape);
+    in_strides_adjusted = std::move(collapsed_strides);
+    in_strides_adjusted.push_back(in.strides()[axis]);
+
+    batch_ndim = in_batch_adjusted.size();
   }
 
   auto radices = supported_radices();
@@ -628,10 +708,10 @@ void fft_op(
   // Setup function constants
   bool power_of_2 = is_power_of_2(fft_size);
 
-  auto make_int = [](int* a, int i) {
+  auto make_int = [](const int* a, int i) {
     return std::make_tuple(a, MTL::DataType::DataTypeInt, i);
   };
-  auto make_bool = [](bool* a, int i) {
+  auto make_bool = [](const bool* a, int i) {
     return std::make_tuple(a, MTL::DataType::DataTypeBool, i);
   };
 
@@ -659,7 +739,19 @@ void fft_op(
   if (real && inverse && four_step_params.required) {
     size = out.size();
   }
-  int total_batch_size = size / n;
+
+  size_t n_transforms = size / n;
+
+  // TODO: Fix and support larger indices
+  if (n_transforms > INT32_MAX) {
+    std::ostringstream msg;
+    msg << "[FFT] GPU FFT supports at most " << INT32_MAX
+        << " transforms per call, but got " << n_transforms << ".";
+    throw std::runtime_error(msg.str());
+  }
+
+  int total_batch_size = n_transforms;
+
   static const std::vector<int> bluestein_twiddle_table_plan = {
       0, 0, 4, 0, 0, 0, 0, 0, 0};
   bool use_bluestein_twiddle_table = !real &&
@@ -669,6 +761,8 @@ void fft_op(
   if (plan.bluestein_n > 0 && !real) {
     func_consts.push_back(make_bool(&use_bluestein_twiddle_table, 22));
   }
+  func_consts.push_back(make_bool(&do_strided_load, 50));
+
   int threads_per_fft = (fft_size + elems_per_thread - 1) / elems_per_thread;
 
   // We batch among threadgroups for improved efficiency when n is small
@@ -680,6 +774,14 @@ void fft_op(
         threadgroup_batch_size,
         std::min(MIN_COALESCE_WIDTH, MAX_STOCKHAM_FFT_SIZE / fft_size));
   }
+
+  // Batching for strided as well
+  if (do_strided_load) {
+    threadgroup_batch_size = std::max(
+        threadgroup_batch_size,
+        std::min(MIN_COALESCE_WIDTH, MAX_STOCKHAM_FFT_SIZE / fft_size));
+  }
+
   int threadgroup_mem_size = next_power_of_2(threadgroup_batch_size * fft_size);
   // The plan keeps every step within the threadgroup memory limit
   assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
@@ -725,6 +827,10 @@ void fft_op(
     if (use_bluestein_twiddle_table) {
       kname << "_precomputed";
     }
+    if (do_strided_load) {
+      kname << "_strided";
+    }
+
     std::string hash_name = kname.str();
     auto template_def = func_name == "four_step_fft" ? get_template_definition(
                                                            base_name,
@@ -793,6 +899,13 @@ void fft_op(
       compute_encoder.set_bytes(n, 5);
       compute_encoder.set_bytes(total_batch_size, 6);
       compute_encoder.set_bytes(plan.rader_n, 7);
+
+      if (do_strided_load) {
+        compute_encoder.set_bytes(batch_ndim, 8);
+        compute_encoder.set_vector_bytes(in_batch_adjusted, 9);
+        compute_encoder.set_vector_bytes(in_strides_adjusted, 10);
+      }
+
     } else if (four_step_params.required) {
       compute_encoder.set_compute_pipeline_state(kernel);
       compute_encoder.set_input_array(in_contiguous, 0);
@@ -808,6 +921,12 @@ void fft_op(
 
       compute_encoder.set_bytes(n, 2);
       compute_encoder.set_bytes(total_batch_size, 3);
+
+      if (do_strided_load) {
+        compute_encoder.set_bytes(batch_ndim, 8);
+        compute_encoder.set_vector_bytes(in_batch_adjusted, 9);
+        compute_encoder.set_vector_bytes(in_strides_adjusted, 10);
+      }
     }
 
     auto group_dims = MTL::Size(1, threadgroup_batch_size, threads_per_fft);
@@ -830,6 +949,15 @@ void fft_op(
   fft_op(in, out, axis, inverse, real, FourStepParams(), inplace, s);
 }
 
+// The n == 1 and multi upload Bluestein paths replace the buffer of out.
+bool fft_supports_inplace(int n) {
+  if (n == 1) {
+    return false;
+  }
+  auto plan = plan_fft(n);
+  return !plan.four_step || plan.bluestein_n == -1;
+}
+
 void nd_fft_op(
     const array& in,
     array& out,
@@ -837,26 +965,48 @@ void nd_fft_op(
     bool inverse,
     bool real,
     const Stream& s) {
+  // Skip identity transforms so temporaries cannot alias the input or output.
+  std::vector<size_t> filtered_axes;
+  for (auto axis : axes) {
+    if (in.shape(axis) != 1 || (real && axis == axes.back())) {
+      filtered_axes.push_back(axis);
+    }
+  }
+  if (filtered_axes.empty()) {
+    out.copy_shared_buffer(in);
+    return;
+  }
+  if (filtered_axes.size() == 1) {
+    fft_op(in, out, filtered_axes[0], inverse, real, /*inplace=*/false, s);
+    return;
+  }
+
   // Perform ND FFT on GPU as a series of 1D FFTs
   auto temp_shape = inverse ? in.shape() : out.shape();
   std::vector<array> temp_arrs;
   temp_arrs.emplace_back(temp_shape, complex64, nullptr, std::vector<array>{});
-  if (axes.size() > 2) {
+  if (filtered_axes.size() > 2) {
     temp_arrs.emplace_back(
         temp_shape, complex64, nullptr, std::vector<array>{});
   }
-  for (int i = axes.size() - 1; i >= 0; i--) {
-    int reverse_index = axes.size() - i - 1;
-    // For 5D and above, we don't want to reallocate our two temporary arrays
-    bool inplace = reverse_index >= 3 && i != 0;
+  for (int i = filtered_axes.size() - 1; i >= 0; i--) {
+    int reverse_index = filtered_axes.size() - i - 1;
+    // Reuse the two temporaries once both exist.
+    bool inplace = reverse_index >= 2 && i != 0;
     // Opposite order for fft vs ifft
     int index = inverse ? reverse_index : i;
-    size_t axis = axes[index];
+    size_t axis = filtered_axes[index];
     // Mirror np.fft.(i)rfftn and perform a real transform
     // only on the final axis.
-    bool step_real = (real && index == axes.size() - 1);
-    const array& in_arr = i == axes.size() - 1 ? in : temp_arrs[i % 2];
+    bool step_real = (real && index == filtered_axes.size() - 1);
+    const array& in_arr = i == filtered_axes.size() - 1 ? in : temp_arrs[i % 2];
     array& out_arr = i == 0 ? out : temp_arrs[1 - i % 2];
+    if (inplace && !fft_supports_inplace(in_arr.shape(axis))) {
+      // Earlier kernels still read the old buffer.
+      metal::get_command_encoder(s).add_temporary(out_arr);
+      out_arr = array(temp_shape, complex64, nullptr, {});
+      inplace = false;
+    }
     fft_op(in_arr, out_arr, axis, inverse, step_real, inplace, s);
   }
 
@@ -866,6 +1016,11 @@ void nd_fft_op(
 void FFT::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   auto& in = inputs[0];
+
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    return;
+  }
 
   if (axes_.size() > 1) {
     nd_fft_op(in, out, axes_, inverse_, real_, s);

@@ -47,9 +47,11 @@ class CommonAllocator : public Allocator {
   }
 
   size_t get_active_memory() const {
+    std::unique_lock lk(mutex_);
     return active_memory_;
   };
   size_t get_peak_memory() const {
+    std::unique_lock lk(mutex_);
     return peak_memory_;
   };
   void reset_peak_memory() {
@@ -57,7 +59,12 @@ class CommonAllocator : public Allocator {
     peak_memory_ = 0;
   };
   size_t get_memory_limit() {
+    std::unique_lock lk(mutex_);
     return memory_limit_;
+  }
+  bool over_memory_limit() const {
+    std::unique_lock lk(mutex_);
+    return active_memory_ > memory_limit_;
   }
   size_t set_memory_limit(size_t limit) {
     std::unique_lock lk(mutex_);
@@ -119,12 +126,12 @@ void CommonAllocator::free(Buffer buffer) {
   std::unique_lock lk(mutex_);
   active_memory_ -= sz;
 
-  if (sz > 0 && buffer_cache_.cache_size() + sz <= cache_limit_) {
-    buffer_cache_.recycle_to_cache(buffer.ptr());
-  } else {
-    lk.unlock();
-    std::free(buffer.ptr());
+  if (sz > 0 && buffer_cache_.cache_size() + sz <= cache_limit_ &&
+      buffer_cache_.recycle_to_cache(buffer.ptr())) {
+    return;
   }
+  lk.unlock();
+  std::free(buffer.ptr());
 }
 
 size_t CommonAllocator::size(Buffer buffer) const {
@@ -176,6 +183,10 @@ Allocator& allocator() {
   return common_allocator();
 }
 
+bool over_memory_limit() {
+  return common_allocator().over_memory_limit();
+}
+
 void* Buffer::raw_ptr() {
   if (!ptr_) {
     return nullptr;
@@ -186,6 +197,8 @@ void* Buffer::raw_ptr() {
 bool can_reuse_alien_buffer(void*) {
   return true;
 }
+
+void move_to_device_memory(Buffer, StreamOrDevice s) {}
 
 } // namespace allocator
 

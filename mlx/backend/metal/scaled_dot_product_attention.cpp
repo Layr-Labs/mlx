@@ -1,5 +1,6 @@
 // Copyright © 2024-26 Apple Inc.
 #include <algorithm>
+#include <optional>
 #include <sstream>
 
 #include "mlx/backend/common/compiled.h"
@@ -24,12 +25,46 @@ bool use_blocked_d512(
     bool has_arr_mask,
     bool do_causal,
     bool has_sinks,
+    int window_size,
     bool output_logsumexp,
     Stream s) {
   return s.device == Device::gpu && !metal::is_nax_available() &&
-      (q.dtype() == float16 || q.dtype() == bfloat16) && q.shape(-1) == 512 &&
-      v.shape(-1) == 512 && q.shape(2) >= 1024 && q.shape(2) <= k.shape(2) &&
-      do_causal && !has_arr_mask && !has_sinks && !output_logsumexp;
+      window_size <= 0 && (q.dtype() == float16 || q.dtype() == bfloat16) &&
+      q.shape(-1) == 512 && v.shape(-1) == 512 && q.shape(2) >= 1024 &&
+      q.shape(2) <= k.shape(2) && do_causal && !has_arr_mask && !has_sinks &&
+      !output_logsumexp;
+}
+
+bool use_nax_split(const array& q) {
+  return metal::is_nax_available() && q.shape(-1) % 32 == 0 &&
+      (env::enable_tf32() || q.dtype() != float32);
+}
+
+// Queries of up to 8 tokens whose heads sharing a KV head stack to more than
+// the vector kernels' rows.
+bool use_split(
+    const array& q,
+    const array& k,
+    const array& v,
+    bool has_arr_mask,
+    bool has_sinks,
+    int window_size,
+    bool output_logsumexp,
+    Stream s) {
+  if (s.device != Device::gpu) {
+    return false;
+  }
+  const int D = q.shape(-1);
+  const bool supported_head_dim = v.shape(-1) == D &&
+      (D == 64 || D == 72 || D == 80 || D == 96 || D == 128 || D == 192 ||
+       D == 256);
+  const int rows = q.shape(2) * (q.shape(1) / k.shape(1));
+  const int max_vector_rows =
+      (metal::device(s.device).get_architecture_gen() < 15) ? 8 : 32;
+  return supported_head_dim && q.shape(2) <= 8 && rows > max_vector_rows &&
+      rows <= 128 && (use_nax_split(q) || k.shape(1) > 1) &&
+      k.shape(2) >= 128 && !has_arr_mask && !has_sinks && window_size <= 0 &&
+      !output_logsumexp;
 }
 
 void sdpa_blocked_softmax(const Stream& s, metal::Device& d, array& scores) {
@@ -38,12 +73,13 @@ void sdpa_blocked_softmax(const Stream& s, metal::Device& d, array& scores) {
 
   int axis_size = scores.shape().back();
   int n_rows = scores.size() / axis_size;
-  std::string kernel_name =
-      axis_size > looped_limit ? "looped_softmax_" : "block_softmax_";
-  if (scores.dtype() != float32) {
-    kernel_name += "precise_";
-  }
-  kernel_name += type_to_name(scores);
+  std::string kernel_name;
+  kernel_name.reserve(32);
+  concatenate(
+      kernel_name,
+      axis_size > looped_limit ? "looped_softmax_" : "block_softmax_",
+      scores.dtype() != float32 ? "precise_" : "",
+      type_to_name(scores));
 
   auto kernel = get_softmax_kernel(d, kernel_name, true, scores);
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -210,6 +246,7 @@ void sdpa_full_self_attention_nax(
     const float scale,
     array& o,
     bool do_causal_,
+    int window_size_,
     const std::optional<array>& mask,
     const std::optional<array>& sinks,
     array* lse) {
@@ -267,6 +304,7 @@ void sdpa_full_self_attention_nax(
   const bool do_causal = do_causal_;
   const bool has_sinks = sinks.has_value();
   const bool save_lse = (lse != nullptr);
+  const int window_size = window_size_;
 
   metal::MTLFCList func_consts = {
       {&align_Q, MTL::DataType::DataTypeBool, 200},
@@ -274,9 +312,11 @@ void sdpa_full_self_attention_nax(
       {&has_mask, MTL::DataType::DataTypeBool, 300},
       {&do_causal, MTL::DataType::DataTypeBool, 301},
       {&has_sinks, MTL::DataType::DataTypeBool, 302},
-      {&save_lse, MTL::DataType::DataTypeBool, 303}};
+      {&save_lse, MTL::DataType::DataTypeBool, 303},
+      {&window_size, MTL::DataType::DataTypeInt, 304}};
 
   std::string base_name;
+  base_name.reserve(128);
   concatenate(
       base_name,
       split_d ? "steel_attention_dsplit_" : "steel_attention_",
@@ -297,6 +337,7 @@ void sdpa_full_self_attention_nax(
       type_to_name(has_mask ? *mask : q));
 
   std::string hash_name;
+  hash_name.reserve(192);
   concatenate(
       hash_name,
       base_name,
@@ -311,7 +352,13 @@ void sdpa_full_self_attention_nax(
       "_has_sinks_",
       (has_sinks ? 't' : 'n'),
       "_save_lse_",
-      (save_lse ? 't' : 'n'));
+      (save_lse ? 't' : 'n'),
+      "_window_");
+  if (window_size > 0) {
+    concatenate(hash_name, window_size);
+  } else {
+    hash_name += 'n';
+  }
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
@@ -402,6 +449,7 @@ void sdpa_full_self_attention_metal(
     const float scale,
     array& o,
     bool do_causal_,
+    int window_size_,
     const std::optional<array>& mask,
     const std::optional<array>& sinks,
     array* lse /* = nullptr */) {
@@ -421,6 +469,7 @@ void sdpa_full_self_attention_metal(
         /* const float scale = */ scale,
         /* array& o = */ o,
         /* bool do_causal_ = */ do_causal_,
+        /* int window_size_ = */ window_size_,
         /* const std::optional<array>& mask = */ mask,
         /* const std::optional<array>& sinks = */ sinks,
         /* array* lse = */ lse);
@@ -432,10 +481,12 @@ void sdpa_full_self_attention_metal(
   // amortize the padding and output copy. The override is read per call.
   //
   // Skipped when the logsumexp is needed
-  bool pad_default = qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks;
+  int pad_head_dim = config::get("MLX_SDPA_PAD_HEAD_DIM", -1);
+  if (pad_head_dim < 0) {
+    pad_head_dim = qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks;
+  }
   if ((D == 72 || D == 80) && lse == nullptr && metal::is_nax_available() &&
-      (q.dtype() == float16 || q.dtype() == bfloat16) &&
-      env::get_var("MLX_SDPA_PAD_HEAD_DIM", pad_default ? 1 : 0) == 1) {
+      (q.dtype() == float16 || q.dtype() == bfloat16) && pad_head_dim == 1) {
     constexpr int pad_to = 96;
     auto& enc = metal::get_command_encoder(s);
     array zero = array(0, q.dtype());
@@ -479,6 +530,7 @@ void sdpa_full_self_attention_metal(
         /* const float scale = */ scale,
         /* array& o = */ op,
         /* bool do_causal_ = */ do_causal_,
+        /* int window_size_ = */ window_size_,
         /* const std::optional<array>& mask = */ mask,
         /* const std::optional<array>& sinks = */ sinks,
         /* array* lse = */ nullptr);
@@ -521,6 +573,7 @@ void sdpa_full_self_attention_metal(
   const bool do_causal = do_causal_;
   const bool has_sinks = sinks.has_value();
   const bool save_lse = (lse != nullptr);
+  const int window_size = window_size_;
 
   metal::MTLFCList func_consts = {
       {&align_Q, MTL::DataType::DataTypeBool, 200},
@@ -528,9 +581,11 @@ void sdpa_full_self_attention_metal(
       {&has_mask, MTL::DataType::DataTypeBool, 300},
       {&do_causal, MTL::DataType::DataTypeBool, 301},
       {&has_sinks, MTL::DataType::DataTypeBool, 302},
-      {&save_lse, MTL::DataType::DataTypeBool, 303}};
+      {&save_lse, MTL::DataType::DataTypeBool, 303},
+      {&window_size, MTL::DataType::DataTypeInt, 304}};
 
   std::string base_name;
+  base_name.reserve(128);
   concatenate(
       base_name,
       "steel_attention_",
@@ -551,6 +606,7 @@ void sdpa_full_self_attention_metal(
       type_to_name(has_mask ? *mask : q));
 
   std::string hash_name;
+  hash_name.reserve(192);
   concatenate(
       hash_name,
       base_name,
@@ -565,7 +621,13 @@ void sdpa_full_self_attention_metal(
       "_has_sinks_",
       (has_sinks ? 't' : 'n'),
       "_save_lse_",
-      (save_lse ? 't' : 'n'));
+      (save_lse ? 't' : 'n'),
+      "_window_");
+  if (window_size > 0) {
+    concatenate(hash_name, window_size);
+  } else {
+    hash_name += 'n';
+  }
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
@@ -646,6 +708,15 @@ void sdpa_full_self_attention_metal(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
+// Upper bound on the number of keys one query reads
+int visible_keys(int N, int qL, int window_size, bool do_causal) {
+  if (window_size <= 0) {
+    return N;
+  }
+  int span = do_causal ? window_size : 2 * window_size;
+  return std::min(N, span + qL - 1);
+}
+
 bool sdpa_vector(
     const Stream& s,
     metal::Device& d,
@@ -655,17 +726,20 @@ bool sdpa_vector(
     array& out,
     float scale,
     bool do_causal,
+    int window_size,
     const std::optional<array>& mask,
     const std::optional<array>& sinks) {
   // Set the kernel name
   std::string kname;
   kname.reserve(64);
-  kname += "sdpa_vector_";
-  kname += get_type_string(q.dtype());
-  kname += "_";
-  kname += std::to_string(q.shape(-1));
-  kname += "_";
-  kname += std::to_string(v.shape(-1));
+  concatenate(
+      kname,
+      "sdpa_vector_",
+      get_type_string(q.dtype()),
+      '_',
+      q.shape(-1),
+      '_',
+      v.shape(-1));
 
   // Compute the necessary sizes
   int gqa_factor = q.shape(1) / k.shape(1);
@@ -690,12 +764,22 @@ bool sdpa_vector(
       {&bool_mask, MTL::DataType::DataTypeBool, 23},
       {&float_mask, MTL::DataType::DataTypeBool, 24},
       {&has_sinks, MTL::DataType::DataTypeBool, 25},
+      {&window_size, MTL::DataType::DataTypeInt, 27},
   };
-  std::string hash_name = kname;
-  hash_name += has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask";
-  hash_name += query_transposed ? "_qt" : "_qnt";
-  hash_name += do_causal ? "_c" : "_nc";
-  hash_name += has_sinks ? "_sinks" : "_nosinks";
+  std::string hash_name;
+  hash_name.reserve(128);
+  concatenate(
+      hash_name,
+      kname,
+      has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask",
+      query_transposed ? "_qt" : "_qnt",
+      do_causal ? "_c" : "_nc",
+      has_sinks ? "_sinks" : "_nosinks");
+  if (window_size > 0) {
+    concatenate(hash_name, "_w", window_size);
+  } else {
+    hash_name += "_nw";
+  }
 
   // Get the kernel
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -749,6 +833,7 @@ void sdpa_vector_2pass(
     array& out,
     float scale,
     bool do_causal,
+    int window_size,
     const std::optional<array>& mask,
     const std::optional<array>& sinks) {
   // Set the kernel name
@@ -759,33 +844,36 @@ void sdpa_vector_2pass(
   bool gqa_dims =
       (gqa_factor == 8 && (q.shape(-1) == 64 || q.shape(-1) == 128)) ||
       ((gqa_factor == 12 || gqa_factor == 16) && q.shape(-1) == 128);
-  if (!mask && !sinks && q.shape(2) == 1 &&
+  if (!mask && !sinks && window_size <= 0 && q.shape(2) == 1 &&
       q.shape(1) == gqa_factor * k.shape(1) && q.shape(-1) == v.shape(-1) &&
       gqa_dims && k.shape(2) >= 8192) {
-    kname += "_gqa_";
-    kname += std::to_string(gqa_factor);
+    concatenate(kname, "_gqa_", gqa_factor);
   }
-  kname += "_";
-  kname += get_type_string(q.dtype());
-  kname += "_";
-  kname += std::to_string(q.shape(-1));
-  kname += "_";
-  kname += std::to_string(v.shape(-1));
+  concatenate(
+      kname,
+      '_',
+      get_type_string(q.dtype()),
+      '_',
+      q.shape(-1),
+      '_',
+      v.shape(-1));
 
   // Compute the necessary sizes
   int n_simds = gqa_factor * q.shape(2);
 
   char devc = d.get_architecture().back();
   int N = k.shape(2);
+  // Choose the blocks from the keys inside the window
+  int n_keys = visible_keys(N, q.shape(2), window_size, do_causal);
   int blocks;
   if (devc == 's') {
     blocks = 64;
-    if (N > 1024 && n_simds > 4) {
-      if (N <= 8192) {
+    if (n_keys > 1024 && n_simds > 4) {
+      if (n_keys <= 8192) {
         blocks = 128;
-      } else if (N <= 32768) {
+      } else if (n_keys <= 32768) {
         blocks = 256;
-      } else if (N <= 65536) {
+      } else if (n_keys <= 65536) {
         blocks = 512;
       } else {
         blocks = 1024;
@@ -793,12 +881,12 @@ void sdpa_vector_2pass(
     }
   } else if (devc == 'd') {
     blocks = 128;
-    if (n_simds <= 2 && N > 8192) {
+    if (n_simds <= 2 && n_keys > 8192) {
       blocks = 256;
     } else if (n_simds >= 6) {
-      if (N >= 16384 && N < 65536) {
+      if (n_keys >= 16384 && n_keys < 65536) {
         blocks = 512;
-      } else if (N >= 65536) {
+      } else if (n_keys >= 65536) {
         blocks = 1024;
       }
     }
@@ -809,7 +897,7 @@ void sdpa_vector_2pass(
       blocks = 32;
     }
   }
-  if (int blocks_env = env::get_var("MLX_SDPA_BLOCKS", 0); blocks_env > 0) {
+  if (int blocks_env = config::get("MLX_SDPA_BLOCKS", 0); blocks_env > 0) {
     // The 2-pass reduction consumes the partials in simd-width (32) chunks
     // and silently drops the tail otherwise, so round up to a multiple of 32.
     blocks = ((blocks_env + 31) / 32) * 32;
@@ -854,13 +942,23 @@ void sdpa_vector_2pass(
       {&float_mask, MTL::DataType::DataTypeBool, 24},
       {&has_sinks, MTL::DataType::DataTypeBool, 25},
       {&blocks, MTL::DataType::DataTypeInt, 26},
+      {&window_size, MTL::DataType::DataTypeInt, 27},
   };
-  std::string hash_name = kname;
-  hash_name += has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask";
-  hash_name += query_transposed ? "_qt" : "_qnt";
-  hash_name += do_causal ? "_c" : "_nc";
-  hash_name += has_sinks ? "_sinks_" : "_nosinks_";
-  hash_name += std::to_string(blocks);
+  std::string hash_name;
+  hash_name.reserve(128);
+  concatenate(
+      hash_name,
+      kname,
+      has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask",
+      query_transposed ? "_qt" : "_qnt",
+      do_causal ? "_c" : "_nc",
+      has_sinks ? "_sinks_" : "_nosinks_",
+      blocks);
+  if (window_size > 0) {
+    concatenate(hash_name, "_w", window_size);
+  } else {
+    hash_name += "_nw";
+  }
 
   // Get the kernel
   auto kernel = d.get_kernel(kname, hash_name, func_consts);
@@ -936,6 +1034,183 @@ void sdpa_vector_2pass(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
+void sdpa_split(
+    const Stream& s,
+    metal::Device& d,
+    const array& q,
+    const array& k,
+    const array& v,
+    const float scale,
+    array& o,
+    bool do_causal) {
+  using namespace mlx::steel;
+
+  int B = q.shape(0);
+  int H = q.shape(1);
+  int kvH = k.shape(1);
+  int gqa_factor = H / kvH;
+  int qL = q.shape(2);
+  int kL = k.shape(2);
+
+  const char devc = d.get_architecture().back();
+  int bk = 32;
+  int bd = q.shape(-1);
+  const bool nax = use_nax_split(q);
+  int bq = nax ? 16 : 32;
+  int wm = nax ? 1 : 4;
+  int wn = nax ? (bd == 256 ? 2 : 1) : (bd >= 128 ? 2 : 1);
+  int target_tgs = nax ? 320 : 160;
+
+  if (!nax && bd == 256) {
+    const bool before_m3 = d.get_architecture_gen() < 15;
+    const bool ultra = devc == 'd';
+    if (q.dtype() == float32) {
+      bk = 16;
+    } else if (gqa_factor * qL <= 48 && kL >= 8192) {
+      bq = 48;
+      wm = 6;
+      wn = (before_m3 && q.dtype() == bfloat16) ? 2 : 1;
+      target_tgs = (before_m3 && ultra) ? 320 : 160;
+    } else if (kL >= 1024 && !(before_m3 && ultra)) {
+      bk = 16;
+    }
+  }
+  // Base GPUs fill with half as many threadgroups.
+  if (devc == 'g' || devc == 'p') {
+    target_tgs /= 2;
+  }
+
+  int row_groups = (gqa_factor * qL + bq - 1) / bq;
+
+  const int NK = (kL + bk - 1) / bk;
+  const int NK_aligned = kL / bk;
+
+  int current_tgs = B * kvH * row_groups;
+  int blocks = std::max(1, target_tgs / current_tgs);
+  int split_blocks = (NK + blocks - 1) / blocks;
+  blocks = (NK + split_blocks - 1) / split_blocks;
+
+  array partials({B, H, qL, blocks, bd}, float32, nullptr, {});
+  array sums({B, H, qL, blocks}, float32, nullptr, {});
+  array maxs({B, H, qL, blocks}, float32, nullptr, {});
+  partials.set_data(allocator::malloc(partials.nbytes()));
+  sums.set_data(allocator::malloc(sums.nbytes()));
+  maxs.set_data(allocator::malloc(maxs.nbytes()));
+  auto& compute_encoder = metal::get_command_encoder(s);
+  compute_encoder.add_temporary(partials);
+  compute_encoder.add_temporary(sums);
+  compute_encoder.add_temporary(maxs);
+
+  const bool align_K = (kL % bk) == 0;
+  metal::MTLFCList func_consts = {
+      {&align_K, MTL::DataType::DataTypeBool, 201},
+      {&do_causal, MTL::DataType::DataTypeBool, 301}};
+
+  std::string base_name;
+  base_name.reserve(128);
+  if (nax) {
+    concatenate(
+        base_name,
+        "steel_attention_split_",
+        type_to_name(q),
+        "_bk",
+        bk,
+        "_bd",
+        bd,
+        "_wn",
+        wn);
+  } else {
+    concatenate(
+        base_name,
+        "steel_attention_split_",
+        type_to_name(q),
+        "_bq",
+        bq,
+        "_bk",
+        bk,
+        "_bd",
+        bd,
+        "_wm",
+        wm,
+        "_wn",
+        wn);
+  }
+  std::string hash_name;
+  hash_name.reserve(192);
+  concatenate(
+      hash_name,
+      base_name,
+      "_align_K_",
+      (align_K ? 't' : 'n'),
+      "_do_causal_",
+      (do_causal ? 't' : 'n'));
+
+  auto kernel = nax
+      ? get_steel_attention_split_nax_kernel(
+            d, base_name, hash_name, func_consts, q, bk, bd, wn)
+      : get_steel_attention_split_kernel(
+            d, base_name, hash_name, func_consts, q, bq, bk, bd, wm, wn);
+  compute_encoder.set_compute_pipeline_state(kernel);
+
+  AttnParams params{
+      /* int B = */ B,
+      /* int H = */ H,
+      /* int D = */ bd,
+
+      /* int qL = */ qL,
+      /* int kL = */ kL,
+
+      /* int gqa_factor = */ gqa_factor,
+      /* float scale = */ scale,
+
+      /* int NQ = */ 1,
+      /* int NK = */ NK,
+
+      /* int NQ_aligned = */ 0,
+      /* int NK_aligned = */ NK_aligned,
+
+      /* int qL_rem = */ qL,
+      /* int kL_rem = */ (kL - NK_aligned * bk),
+      /* int qL_off = */ (kL - qL),
+
+      /* int64_t Q_strides[3] = */ {q.strides(0), q.strides(1), q.strides(2)},
+      /* int64_t K_strides[3] = */ {k.strides(0), k.strides(1), k.strides(2)},
+      /* int64_t V_strides[3] = */ {v.strides(0), v.strides(1), v.strides(2)},
+      /* int64_t O_strides[3] = */ {o.strides(0), o.strides(1), o.strides(2)}};
+
+  compute_encoder.set_input_array(q, 0);
+  compute_encoder.set_input_array(k, 1);
+  compute_encoder.set_input_array(v, 2);
+  compute_encoder.set_output_array(partials, 3);
+  compute_encoder.set_output_array(sums, 4);
+  compute_encoder.set_output_array(maxs, 5);
+  compute_encoder.set_bytes(params, 6);
+  compute_encoder.set_bytes(split_blocks, 7);
+
+  MTL::Size grid_dims = MTL::Size(blocks * row_groups, kvH, B);
+  MTL::Size group_dims = MTL::Size(32, wm * wn, 1);
+  check_kernel_threadgroup_size(kernel, group_dims, hash_name);
+  compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+
+  std::string kname;
+  kname.reserve(32);
+  concatenate(kname, "sdpa_split_reduce_", get_type_string(q.dtype()), "_", bd);
+  kernel = d.get_kernel(kname);
+  compute_encoder.set_compute_pipeline_state(kernel);
+
+  compute_encoder.set_input_array(partials, 0);
+  compute_encoder.set_input_array(sums, 1);
+  compute_encoder.set_input_array(maxs, 2);
+  compute_encoder.set_output_array(o, 3);
+  compute_encoder.set_bytes(blocks, 4);
+  compute_encoder.set_vector_bytes(o.strides(), 3, 5);
+
+  grid_dims = MTL::Size(qL, H, B);
+  group_dims = MTL::Size(32, 1, 1);
+  check_kernel_threadgroup_size(kernel, group_dims, kname);
+  compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+}
+
 std::tuple<bool, std::string> has_fused_kernel(
     const array& q,
     const array& k,
@@ -943,10 +1218,22 @@ std::tuple<bool, std::string> has_fused_kernel(
     bool has_mask,
     bool has_arr_mask,
     bool do_causal,
+    bool has_sinks,
+    int window_size,
     bool output_logsumexp,
     Stream s) {
   if (s.device != Device::gpu) {
     return {false, "the fused kernels require a GPU (Metal) stream."};
+  }
+
+  if (window_size > 0 && q.shape(2) > 8 && q.shape(2) > k.shape(2)) {
+    return {
+        false,
+        "the full attention kernel with a window requires the query sequence "
+        "to be no longer than the key sequence."};
+  }
+  if (output_logsumexp && window_size > 0) {
+    return {false, "window support for backward attention is NYI"};
   }
 
   if (output_logsumexp && has_arr_mask) {
@@ -1015,7 +1302,9 @@ std::tuple<bool, std::string> has_fused_kernel(
           << ".";
       return {false, msg.str()};
     }
-    if (query_sequence_length * gqa_factor > 32) {
+    bool has_split_kernel = use_split(
+        q, k, v, has_arr_mask, has_sinks, window_size, output_logsumexp, s);
+    if (!has_split_kernel && query_sequence_length * gqa_factor > 32) {
       msg << "the vector attention kernel requires the query length times "
           << "the GQA factor to be at most 32; got query length "
           << query_sequence_length << " and GQA factor " << gqa_factor << ".";
@@ -1025,7 +1314,7 @@ std::tuple<bool, std::string> has_fused_kernel(
     // cost. By default, use it only for one query, GQA factor 8, and no array
     // mask.
     if (query_head_dim == 512) {
-      int min_key_sequence_length = env::get_var("MLX_SDPA_D512_MIN_KL", 1024);
+      int min_key_sequence_length = config::get("MLX_SDPA_D512_MIN_KL", 1024);
       bool always = (min_key_sequence_length == 0);
       if (!always && query_sequence_length != 1) {
         msg << "the vector attention kernel for head dim 512 defaults to "
@@ -1127,14 +1416,14 @@ array vjp_row_slice(const array& x, int t0, int len) {
 std::pair<int, int> sdpa_vjp_blocks(int B, int H, int qL, int kL, Dtype ctype) {
   constexpr int kDefaultBlock = 1024;
 
-  int blk = env::get_var("MLX_SDPA_VJP_BLOCK", kDefaultBlock);
+  int blk = config::get("MLX_SDPA_VJP_BLOCK", kDefaultBlock);
 
   int bq = std::min(blk, qL);
   int bk = std::min(blk, kL);
-  if (int e = env::get_var("MLX_SDPA_VJP_BQ", 0); e > 0) {
+  if (int e = config::get("MLX_SDPA_VJP_BQ", 0); e > 0) {
     bq = std::min(e, qL);
   }
-  if (int e = env::get_var("MLX_SDPA_VJP_BK", 0); e > 0) {
+  if (int e = config::get("MLX_SDPA_VJP_BK", 0); e > 0) {
     bk = std::min(e, kL);
   }
   return {bq, bk};
@@ -1173,20 +1462,42 @@ void sdpa_vjp_blocked(
   auto [BQ, BK] = sdpa_vjp_blocks(B, H, qL, kL, q.dtype());
 
   Dtype ctype = q.dtype();
+  Dtype gtype = ctype;
   std::string tname = get_type_string(ctype);
 
   auto ds_kernel = d.get_kernel("sdpa_vjp_ds_" + tname);
-  auto red_add = d.get_kernel("sdpa_vjp_reduce_add_" + tname);
-  auto red_set = d.get_kernel("sdpa_vjp_reduce_set_" + tname);
+  auto red_add = d.get_kernel("sdpa_vjp_reduce_add_" + tname + "_" + tname);
+  auto red_set = d.get_kernel("sdpa_vjp_reduce_set_" + tname + "_" + tname);
+  auto red_add_g = red_add;
+  auto red_set_g = red_set;
 
-  // Temporary tiles
-  array s_buf = vjp_alloc({BH, BQ, BK}, ctype, s);
+  // In float16, small dS values underflow. So for float16, dS and the dQ and
+  // dK tiles made from it stay in float32.
+  bool ds32 = (ctype == float16);
+  if (ds32) {
+    gtype = float32;
+    std::string gname = get_type_string(gtype) + "_" + tname;
+    red_add_g = d.get_kernel("sdpa_vjp_reduce_add_" + gname);
+    red_set_g = d.get_kernel("sdpa_vjp_reduce_set_" + gname);
+  }
+
+  // Temporary tiles. The scores S stay in float32 to keep precision.
+  array s_buf = vjp_alloc({BH, BQ, BK}, float32, s);
   array dp_buf = vjp_alloc({BH, BQ, BK}, ctype, s);
   array p_buf = vjp_alloc({BH, BQ, BK}, ctype, s);
 
+  // For half precision inputs Q and K operands stay in float32 too.
+  const bool upcast = (ctype != float32);
+  std::optional<array> q32_buf;
+  std::optional<array> k32_buf;
+  if (upcast) {
+    q32_buf = vjp_alloc({B, H, BQ, D}, float32, s);
+    k32_buf = vjp_alloc({B, Hk, BK, D}, float32, s);
+  }
+
   // Output of the gemms
-  array dq_tile = vjp_alloc({BH, BQ, D}, ctype, s);
-  array dk_tile = vjp_alloc({BH, BK, D}, ctype, s);
+  array dq_tile = vjp_alloc({BH, BQ, D}, gtype, s);
+  array dk_tile = vjp_alloc({BH, BK, D}, gtype, s);
   array dv_tile = vjp_alloc({BH, BK, Dv}, ctype, s);
 
   // Accumulators for the result
@@ -1205,8 +1516,8 @@ void sdpa_vjp_blocked(
                         int acc_rows,
                         int row_off,
                         int nbh,
-                        bool accum) {
-    compute_encoder.set_compute_pipeline_state(accum ? red_add : red_set);
+                        MTL::ComputePipelineState* reduce_kernel) {
+    compute_encoder.set_compute_pipeline_state(reduce_kernel);
     compute_encoder.set_input_array(src, 0);
     compute_encoder.set_input_array(acc, 1);
     compute_encoder.set_output_array(acc, 1);
@@ -1237,6 +1548,15 @@ void sdpa_vjp_blocked(
     array k_sl = vjp_row_slice(k, j0, bk_len);
     array v_sl = vjp_row_slice(v, j0, bk_len);
 
+    // The K operand of S = Q @ K.T
+    array k_op = k_sl;
+    Strides k_op_bs = k_bs;
+    if (upcast) {
+      k_op = vjp_view(*k32_buf, {B, Hk, bk_len, D});
+      copy_gpu_inplace(k_sl, k_op, CopyType::General, s);
+      k_op_bs = {Hk * int64_t(bk_len) * D, int64_t(bk_len) * D, 0};
+    }
+
     bool kv_accum = false;
 
     for (int ii = 0; ii < n_i; ++ii) {
@@ -1250,13 +1570,25 @@ void sdpa_vjp_blocked(
       array q_sl = vjp_row_slice(q, i0, bq_len);
       array o_sl = vjp_row_slice(cot_o, i0, bq_len);
 
+      // The Q operand of S = Q @ K.T
+      array q_op = q_sl;
+      Strides q_op_bs = q_bs;
+      if (upcast) {
+        q_op = vjp_view(*q32_buf, {B, H, bq_len, D});
+        copy_gpu_inplace(q_sl, q_op, CopyType::General, s);
+        q_op_bs = {
+            H * int64_t(bq_len) * D,
+            G * int64_t(bq_len) * D,
+            int64_t(bq_len) * D};
+      }
+
       array s_v = vjp_view(s_buf, {BH, bq_len, bk_len});
       // S = Q @ K.T
       steel_matmul(
           s,
           d,
-          q_sl,
-          k_sl,
+          q_op,
+          k_op,
           s_v,
           bq_len,
           bk_len,
@@ -1268,8 +1600,8 @@ void sdpa_vjp_blocked(
           true,
           copies,
           bshape,
-          q_bs,
-          k_bs);
+          q_op_bs,
+          k_op_bs);
 
       array dp_v = vjp_view(dp_buf, {BH, bq_len, bk_len});
       // dP = dO @ V.T
@@ -1292,7 +1624,10 @@ void sdpa_vjp_blocked(
           o_bs,
           v_bs);
 
-      array ds_v = vjp_view(s_buf, {BH, bq_len, bk_len});
+      // dS overwrites S (float16) or dP (other types). Each element is read
+      // once and written once.
+      array ds_v = vjp_view(ds32 ? s_buf : dp_buf, {BH, bq_len, bk_len});
+      // The dQ and dK gemms need operands in the dtype of dS.
       array p_v = vjp_view(p_buf, {BH, bq_len, bk_len});
 
       SDPAVJPTileParams params{
@@ -1304,7 +1639,7 @@ void sdpa_vjp_blocked(
       compute_encoder.set_input_array(dp_v, 1);
       compute_encoder.set_input_array(lse, 2);
       compute_encoder.set_input_array(odo, 3);
-      compute_encoder.set_output_array(s_v, 4);
+      compute_encoder.set_output_array(ds_v, 4);
       compute_encoder.set_output_array(p_v, 5);
       compute_encoder.set_bytes(params, 6);
       compute_encoder.dispatch_threads(
@@ -1319,7 +1654,7 @@ void sdpa_vjp_blocked(
           s,
           d,
           ds_v,
-          k_sl,
+          (ds32 ? k_op : k_sl),
           dq_v,
           bq_len,
           D,
@@ -1332,7 +1667,7 @@ void sdpa_vjp_blocked(
           copies,
           bshape,
           sc_bs,
-          k_bs);
+          (ds32 ? k_op_bs : k_bs));
 
       array dk_v = vjp_view(dk_tile, {BH, bk_len, D});
       // dK = dS.T @ Q
@@ -1340,7 +1675,7 @@ void sdpa_vjp_blocked(
           s,
           d,
           ds_v,
-          q_sl,
+          (ds32 ? q_op : q_sl),
           dk_v,
           bk_len,
           D,
@@ -1353,7 +1688,7 @@ void sdpa_vjp_blocked(
           copies,
           bshape,
           sc_bs,
-          q_bs);
+          (ds32 ? q_op_bs : q_bs));
 
       array dv_v = vjp_view(dv_tile, {BH, bk_len, Dv});
       // dV = P.T @ dO
@@ -1377,9 +1712,39 @@ void sdpa_vjp_blocked(
           o_bs);
 
       // dQ[i0] += dQ_tile, dK[j0] += sum_G dK_tile, dV[j0] += sum_G dV_tile
-      run_reduce(dq_v, dq_acc, dq, bq_len, D, 1, qL, i0, BH, j0 != 0);
-      run_reduce(dk_v, dk_acc, dk, bk_len, D, G, kL, j0, BHk, kv_accum);
-      run_reduce(dv_v, dv_acc, dv, bk_len, Dv, G, kL, j0, BHk, kv_accum);
+      run_reduce(
+          dq_v,
+          dq_acc,
+          dq,
+          bq_len,
+          D,
+          1,
+          qL,
+          i0,
+          BH,
+          (j0 != 0 ? red_add_g : red_set_g));
+      run_reduce(
+          dk_v,
+          dk_acc,
+          dk,
+          bk_len,
+          D,
+          G,
+          kL,
+          j0,
+          BHk,
+          (kv_accum ? red_add_g : red_set_g));
+      run_reduce(
+          dv_v,
+          dv_acc,
+          dv,
+          bk_len,
+          Dv,
+          G,
+          kL,
+          j0,
+          BHk,
+          (kv_accum ? red_add : red_set));
 
       kv_accum = true;
     }
@@ -1400,12 +1765,22 @@ bool ScaledDotProductAttention::use_fallback(
     bool has_arr_mask,
     bool do_causal,
     bool has_sinks,
+    int window_size,
     bool is_training,
     bool output_logsumexp,
     bool force_fused,
     Stream s) {
   auto [has_fused, reason] = has_fused_kernel(
-      q, k, v, has_mask, has_arr_mask, do_causal, output_logsumexp, s);
+      q,
+      k,
+      v,
+      has_mask,
+      has_arr_mask,
+      do_causal,
+      has_sinks,
+      window_size,
+      output_logsumexp,
+      s);
   if (force_fused) {
     if (!has_fused) {
       std::ostringstream msg;
@@ -1417,7 +1792,15 @@ bool ScaledDotProductAttention::use_fallback(
     return false;
   }
   if (use_blocked_d512(
-          q, k, v, has_arr_mask, do_causal, has_sinks, output_logsumexp, s)) {
+          q,
+          k,
+          v,
+          has_arr_mask,
+          do_causal,
+          has_sinks,
+          window_size,
+          output_logsumexp,
+          s)) {
     return false;
   }
   if (!has_fused) {
@@ -1429,43 +1812,53 @@ bool ScaledDotProductAttention::use_fallback(
     return false;
   }
 
+  const bool nax = metal::is_nax_available();
   const int query_sequence_length = q.shape(2);
   const int query_head_dim = q.shape(-1);
   const int value_head_dim = v.shape(-1);
 
-  if (query_head_dim == 512 && query_sequence_length > 8) {
-    constexpr int64_t min_query_blocks = 1024;
-    const int64_t query_blocks = int64_t(q.shape(0)) * q.shape(1) *
-        int64_t(ceildiv(query_sequence_length, 32));
-    // The D512 kernel needs this many query blocks to match fallback speed.
-    const bool eligible = metal::is_nax_available() &&
-        (env::enable_tf32() || q.dtype() != float32) &&
-        query_sequence_length >= 1024 && do_causal && !has_arr_mask &&
-        query_blocks >= min_query_blocks;
-    return !eligible;
-  }
-
   // Use headdim-split kernel when NAX is enabled and there are enough query
   // blocks to fill the machine.
-  if (metal::is_nax_available() &&
-      (env::enable_tf32() || q.dtype() != float32) &&
-      query_sequence_length >= 1024 && query_head_dim == 256 &&
+  if (nax && (env::enable_tf32() || q.dtype() != float32) &&
+      (query_head_dim == 256 || query_head_dim == 512) &&
       (do_causal || has_arr_mask)) {
-    return false;
+    if (query_head_dim == 256 && query_sequence_length >= 1024) {
+      return false;
+    }
+
+    if (query_head_dim == 256 &&
+        (q.dtype() == float16 || q.dtype() == bfloat16) &&
+        query_sequence_length >= 512 && int64_t(q.shape(0)) * q.shape(1) >= 8) {
+      return false;
+    }
+
+    int64_t query_blocks =
+        int64_t(q.shape(0)) * q.shape(1) * ceildiv(query_sequence_length, 32);
+    if (query_head_dim == 512 && query_sequence_length >= 1024 &&
+        query_blocks >= 1024) {
+      return false;
+    }
   }
 
-  if (!metal::is_nax_available() && q.dtype() != float32 && do_causal &&
+  if (!nax && (q.dtype() == float16 || q.dtype() == bfloat16) && do_causal &&
       query_head_dim == 256 && query_sequence_length >= 2048 &&
       query_sequence_length == k.shape(2)) {
     return false;
   }
 
   // Unfused path is faster for following shapes.
+  // Full attention:
   if (query_sequence_length > 8) {
-    return query_head_dim == 192 || query_head_dim == 256;
-  } else {
-    return query_head_dim == value_head_dim && query_head_dim == 192;
+    return query_head_dim == 192 || query_head_dim == 256 ||
+        query_head_dim == 512;
   }
+  // Split attention:
+  const int rows = query_sequence_length * (q.shape(1) / k.shape(1));
+  if (rows > 32 && rows <= 128) {
+    return false;
+  }
+  // Vector attention:
+  return query_head_dim == value_head_dim && query_head_dim == 192;
 }
 
 bool ScaledDotProductAttention::supports_bool_mask() {
@@ -1482,6 +1875,13 @@ void ScaledDotProductAttention::eval_gpu(
   auto& k_pre = inputs[1];
   auto& v_pre = inputs[2];
   auto& o = outputs[0];
+
+  if (o.size() == 0) {
+    for (auto& out : outputs) {
+      out.set_data(allocator::malloc(out.nbytes()));
+    }
+    return;
+  }
 
   std::vector<array> copies;
   // Define some copy functions to ensure the layout of the inputs is as
@@ -1509,8 +1909,44 @@ void ScaledDotProductAttention::eval_gpu(
   }
   bool has_arr_mask = inputs.size() > (3 + has_sinks_);
 
+  auto set_transposed_output = [&o]() {
+    int64_t str_oD = 1;
+    int64_t str_oH = o.shape(3);
+    int64_t str_oL = o.shape(1) * str_oH;
+    int64_t str_oB = o.shape(2) * str_oL;
+    size_t data_size = o.shape(0) * str_oB;
+
+    array::Flags flags{
+        /* bool contiguous = */ 1,
+        /* bool row_contiguous = */ 0,
+        /* bool col_contiguous = */ 0,
+    };
+
+    o.set_data(
+        allocator::malloc(o.nbytes()),
+        data_size,
+        {str_oB, str_oH, str_oL, str_oD},
+        flags);
+  };
+
+  if (use_split(
+          q_pre,
+          k_pre,
+          v_pre,
+          has_arr_mask,
+          has_sinks_,
+          window_size_,
+          outputs.size() > 1,
+          s)) {
+    const auto& q = copy_unless(is_matrix_contiguous, q_pre);
+    const auto& k = copy_unless(is_matrix_contiguous, k_pre);
+    const auto& v = copy_unless(is_matrix_contiguous, v_pre);
+    set_transposed_output();
+    sdpa_split(s, d, q, k, v, scale_, o, do_causal_);
+  }
+
   // We are in vector mode ie single query
-  if (q_pre.shape(2) <= 8) {
+  else if (q_pre.shape(2) <= 8) {
     if (outputs.size() > 1) {
       throw std::runtime_error(
           "[scaled_dot_product_attention] the vector kernels do not produce a "
@@ -1578,13 +2014,15 @@ void ScaledDotProductAttention::eval_gpu(
     // We route to the 2 pass fused attention if
     // - The device is large and the sequence length long
     // - The sequence length is even longer and we have gqa
-    bool do_causal = do_causal_ && q.shape(2) > 1;
+    bool csl = do_causal_ && q.shape(2) > 1;
+    int ws = window_size_;
+    int n_keys = visible_keys(k.shape(2), q.shape(2), ws, csl);
     char devc = d.get_architecture().back();
-    if (((devc == 'd' || devc == 's') && k.shape(2) >= 1024) ||
-        (k.shape(1) < q.shape(1) && k.shape(2) >= 4096)) {
-      sdpa_vector_2pass(s, d, q, k, v, o, scale_, do_causal, mask, sinks);
-    } else if (!sdpa_vector(s, d, q, k, v, o, scale_, do_causal, mask, sinks)) {
-      sdpa_vector_2pass(s, d, q, k, v, o, scale_, do_causal, mask, sinks);
+    if (((devc == 'd' || devc == 's') && n_keys >= 1024) ||
+        (k.shape(1) < q.shape(1) && n_keys >= 4096)) {
+      sdpa_vector_2pass(s, d, q, k, v, o, scale_, csl, ws, mask, sinks);
+    } else if (!sdpa_vector(s, d, q, k, v, o, scale_, csl, ws, mask, sinks)) {
+      sdpa_vector_2pass(s, d, q, k, v, o, scale_, csl, ws, mask, sinks);
     }
   }
 
@@ -1594,23 +2032,7 @@ void ScaledDotProductAttention::eval_gpu(
     const auto& k = copy_unless(is_matrix_contiguous, k_pre);
     const auto& v = copy_unless(is_matrix_contiguous, v_pre);
 
-    int64_t str_oD = 1;
-    int64_t str_oH = o.shape(3);
-    int64_t str_oL = o.shape(1) * str_oH;
-    int64_t str_oB = o.shape(2) * str_oL;
-    size_t data_size = o.shape(0) * str_oB;
-
-    array::Flags flags{
-        /* bool contiguous = */ 1,
-        /* bool row_contiguous = */ 0,
-        /* bool col_contiguous = */ 0,
-    };
-
-    o.set_data(
-        allocator::malloc(o.nbytes()),
-        data_size,
-        {str_oB, str_oH, str_oL, str_oD},
-        flags);
+    set_transposed_output();
 
     auto mask = has_arr_mask
         ? std::optional<array>{copy_unless(is_matrix_contiguous, inputs[3])}
@@ -1629,12 +2051,13 @@ void ScaledDotProductAttention::eval_gpu(
             has_arr_mask,
             do_causal_,
             sinks.has_value(),
+            window_size_,
             lse != nullptr,
             s)) {
       sdpa_full_self_attention_blocked(s, d, q, k, v, scale_, o);
     } else {
       sdpa_full_self_attention_metal(
-          s, d, q, k, v, scale_, o, do_causal_, mask, sinks, lse);
+          s, d, q, k, v, scale_, o, do_causal_, window_size_, mask, sinks, lse);
     }
   }
 
@@ -1648,7 +2071,7 @@ bool ScaledDotProductAttentionVJP::use_fallback(const array& q, Stream s) {
   if (s.device != Device::gpu) {
     return true;
   }
-  if (env::get_var("MLX_SDPA_VJP_FALLBACK", 0) != 0) {
+  if (config::get("MLX_SDPA_VJP_FALLBACK", 0) != 0) {
     return true;
   }
   auto dt = q.dtype();
@@ -1664,6 +2087,16 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   if (has_sinks_) {
     throw std::runtime_error(
         "[ScaledDotProductAttentionVJP] NYI: attention sinks");
+  }
+
+  // Return 0s if q or k is empty
+  if (inputs[0].size() == 0 || inputs[1].size() == 0) {
+    array zero(0, outputs[0].dtype());
+    for (auto& out : outputs) {
+      fill_gpu(zero, out, s);
+    }
+    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    return;
   }
 
   auto q = ensure_row_contiguous(inputs[0], d, s);
@@ -1694,12 +2127,8 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   compute_encoder.add_temporary(odo);
 
   std::string odo_name;
-  concatenate(
-      odo_name,
-      "sdpa_vjp_odo_",
-      get_type_string(q.dtype()),
-      "_",
-      std::to_string(Dv));
+  odo_name.reserve(32);
+  concatenate(odo_name, "sdpa_vjp_odo_", get_type_string(q.dtype()), "_", Dv);
 
   auto odo_kernel = d.get_kernel(odo_name);
 

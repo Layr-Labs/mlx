@@ -6,12 +6,8 @@ footer: |
 base:
   name: ml-explore/mlx
   url: https://github.com/ml-explore/mlx
-  # The upstream commit this fork is based on: upstream main on 2026-10-23, the
-  # head that the fork merged on that date. CI (`scripts/check_forkdiff.py`)
-  # requires this hash to equal `git merge-base HEAD upstream/main`. Each upstream
-  # merge moves the merge-base, so the gate fails until this hash and the
-  # sections below are brought up to date.
-  hash: afc03c51105a8e25e70fa2ba0befb214e4f5ec6f
+  # Upstream v0.33.0; the private port keeps the fork CI topology.
+  hash: e3bfb83227c593f289824ee011d1e13e1f44ceb7
 fork:
   name: Layr-Labs/mlx
   url: https://github.com/Layr-Labs/mlx
@@ -38,6 +34,38 @@ def:
     guard is on with a 30 s limit that `JACCL_PROGRESS_TIMEOUT_MS=0` removes;
     `JACCL_TIMEOUT_ACTION=throw` keeps the process alive and throws instead.
   sub:
+    - title: "MLX v0.33.0 integration"
+      description: |
+        Keep fork CI and omit the upstream-only actions. Upstream now accumulates CPU
+        quantized sums in float, walks array destruction without a per-node map,
+        erases Python traces across thread caches and rethrows wire failures.
+        Retain the global compile-cache entrypoints and fork tests for these contracts.
+        Upstream's new `qmv_loop` takes the fork's `get_affine_pack_factor` name, so the
+        full-AOT library builds; `tests/qmv_unaligned_tests.cpp` runs `affine_qmv` with K
+        off the `qmv_fast` alignment against the CPU for 2 to 8 bits.
+      globs:
+        - "tests/qmv_unaligned_tests.cpp"
+        - ".github/actions/build-macos/action.yml"
+        - ".github/actions/test-array-api/action.yml"
+        - ".github/actions/test-macos/action.yml"
+        - ".github/scripts/check_stream_args.py"
+        - ".github/scripts/build-sanitizer-tests.sh"
+        - ".github/workflows/actions.lock"
+    - title: "Affine short-row dispatch"
+      description: |
+        Keep the pre-0.33 affine reduction order for short rows. The new
+        affine MMA path changes draft acceptance during speculative decoding.
+      globs:
+        - "mlx/backend/metal/quantized.cpp"
+    - title: "Metal graph verification in SwiftPM"
+      description: |
+        SwiftPM release builds set `MLX_METAL_RELEASE` to omit the debug allocation
+        registry and per-primitive graph scan. Debug builds keep both checks.
+        This leaves other assertions and the class layouts unchanged.
+      globs:
+        - "mlx/backend/metal/allocator.cpp"
+        - "mlx/backend/metal/device.cpp"
+        - "mlx/backend/metal/eval.cpp"
     - title: "Metal eval: use-after-free with mid-eval synchronization"
       description: |
         `gpu::eval` captured the `MTL::CommandBuffer*` before `eval_gpu` ran and attached the
@@ -162,8 +190,10 @@ def:
         the routes do not change. `tests/qmv_batch_invariant_tests.cpp` compares each window
         of rows with the same rows in a larger launch at GLM and Qwen tensor-parallel shapes,
         for affine and NVFP4 weights with bfloat16 and float32 inputs. The tests binary runs
-        it without the switch (up to 5 rows), and the `qmv_batch_invariant` ctest entry, which
-        Fork Tests runs, runs it with the switch (every count below the limit).
+        it without the switch, below the rows that v0.33.0 can serve with `qmv_mma` or
+        `qmv_nax` (2 or 3 rows of affine weights, up to 5 of NVFP4), and the
+        `qmv_batch_invariant` ctest entry, which Fork Tests runs, runs it with the switch
+        (every count below the limit).
       globs:
         - "mlx/utils.h"
         - "mlx/backend/metal/quantized.cpp"
@@ -216,7 +246,9 @@ def:
         The allocator makes no fixed heap on a virtual GPU (the GitHub-hosted runner), so the
         cases check the heap charge and heap use that match the device. The registration cases
         fill one residency set with a page first, so that the injected failure of a new set is
-        reached with or without the heap in set 0.
+        reached with or without the heap in set 0. Upstream #4883 does not wire caller-owned
+        pages, so the two foreign registration cases check that a wrapper makes no residency
+        set and keeps the allocator counters, with the failure injected.
         When the device has no residency sets (`ResidencySets::enabled()` is false: no Metal 3
         GPU family or macOS before 15, as on the virtual GPU of the hosted runner), the path
         these cases test does not exist. They then print the reason and exit with 77, which
@@ -266,7 +298,7 @@ def:
       globs:
         - "mlx/fast.h"
         - "mlx/fast_primitives.h"
-        - "mlx/backend/common/metal_kernel.cpp"
+        - "mlx/backend/common/custom_kernel.cpp"
         - "mlx/backend/metal/custom_kernel.cpp"
         - "mlx/export.cpp"
     - title: "Cross-thread compile-cache cleanup"
@@ -276,7 +308,7 @@ def:
         A process-lifetime registry records each thread's cache once at construction so those
         entrypoints can erase or clear every live cache, with no per-call hot-path work. (PR #10)
       globs:
-        - "mlx/compile.cpp"
+        - "mlx/compile/compile.cpp"
         - "mlx/compile_impl.h"
         - "tests/compile_tests.cpp"
     - title: "Freed compiled closures leave every thread cache"
@@ -291,7 +323,7 @@ def:
         thread, frees the closure, and checks that the captured array is uniquely referenced.
         (PR #43)
       globs:
-        - "mlx/compile.cpp"
+        - "mlx/compile/compile.cpp"
         - "tests/compile_tests.cpp"
     - title: "Freed Python compiled functions leave every thread cache"
       description: |
@@ -306,7 +338,6 @@ def:
         threads, frees it on the thread that called it last, and compiles the same callable
         again on the other thread. It expects a new trace there. (PR #44)
       globs:
-        - "python/src/transforms.cpp"
         - "python/tests/test_compile.py"
     - title: "Integer floor_divide tests"
       description: |
@@ -413,7 +444,6 @@ def:
         - "mlx/distributed/jaccl/lib/jaccl/ring.cpp"
         - "mlx/distributed/jaccl/lib/jaccl/ring_impl.h"
         - "mlx/distributed/jaccl/lib/jaccl/send_frame.h"
-        - "mlx/distributed/jaccl/lib/jaccl/threadpool.h"
         - "docs/src/usage/distributed.rst"
         - "docs/src/usage/environment_variables.rst"
         - "tests/jaccl/*"
@@ -526,15 +556,16 @@ def:
         gets the same order with a pass of its own for each wait (`end_encoding()` before the
         dispatch, `end_encoding(true)` after it). The fork keeps the wait in the current pass,
         so a wait adds no encoder boundary; `end_encoding(true)` stays available and waits as
-        `wait_for_all_pending` does. Fence waits use the value that the producer's update
-        returned, as upstream does since
+        `wait_for_all_pending` does. Upstream's test of a spin wait retried after an
+        allocation failure accepts that barrier in place of a fence wait. Fence waits use the
+        value that the producer's update returned, as upstream does since
         [ml-explore/mlx#4552](https://github.com/ml-explore/mlx/pull/4552).
       globs:
         - "mlx/fence.h"
         - "mlx/transforms.cpp"
         - "mlx/fast.h"
         - "mlx/fast_primitives.h"
-        - "mlx/backend/common/metal_kernel.cpp"
+        - "mlx/backend/common/custom_kernel.cpp"
         - "mlx/backend/metal/custom_kernel.cpp"
         - "mlx/backend/metal/fence.cpp"
         - "mlx/backend/metal/fenced_input.h"
@@ -544,6 +575,7 @@ def:
         - "mlx/backend/cuda/fence.cpp"
         - "mlx/utils.h"
         - "docs/src/usage/environment_variables.rst"
+        - "tests/alloc_failure_tests.cpp"
     - title: "Cheaper custom-kernel launches and graph bookkeeping"
       description: |
         Host time only: generated sources, kernel names, buffers and dispatch order do not
@@ -553,10 +585,9 @@ def:
         teardown dedups node inputs with a small vector, `eval_impl`'s per-node map is a flat
         open-addressing map, and allocation reads the device's maximum buffer length once.
       globs:
-        - "mlx/array.cpp"
         - "mlx/transforms.cpp"
         - "mlx/fast_primitives.h"
-        - "mlx/backend/common/metal_kernel.cpp"
+        - "mlx/backend/common/custom_kernel.cpp"
         - "mlx/backend/metal/custom_kernel.cpp"
         - "mlx/backend/metal/allocator.cpp"
         - "mlx/backend/cuda/custom_kernel.cpp"
@@ -590,7 +621,6 @@ def:
         dequantized matmul, including sorted and unsorted gathered affine paths.
         Quantization, packing, indexing and Metal kernels remain unchanged.
       globs:
-        - "mlx/backend/cpu/quantized.cpp"
         - "python/tests/test_quantized.py"
     - title: "Every simdgroup runs the MMA in the sorted gather_qmm NAX kernels"
       description: |
@@ -607,6 +637,51 @@ def:
       globs:
         - "mlx/backend/metal/kernels/quantized_nax.h"
         - "mlx/backend/metal/kernels/fp_quantized_nax.h"
+    - title: "NAX small-M K-split affine GEMM and double-buffered NVFP4 GEMM/QMV"
+      description: |
+        Two M5-series NAX quantized Metal kernel optimizations ported from the Muse
+        Glimmer 30B challenge line (`Layr-Labs/mlxfast-muse-glimmer-30b-engine`
+        commits `80b35945` and `9976cc74`):
+        - `qmm_t_nax_staged_ksplit_impl` in `quantized_nax.h`: when `M <= SM` (`M <= 16`,
+          reachable at `8 <= M <= 16` on M5+ NAX via `qmm_splitk_nax` and `qmm_nax`)
+          and `(BM / SM) * 16 == BK` (`BM=64, BK=64, BN=64, WM=4, WN=1`), splits each
+          `BK` step into 16-column slices across all 4 simdgroups instead of leaving 3
+          simdgroups idle, then reduces FP32 partial tiles in simdgroup order in
+          threadgroup memory (FP32 throughout; changes only K-reduction summation order
+          for `8 <= M <= 16` affine 16-bit products on NAX). Gated via Metal function
+          constant `use_ksplit` (index 203) through `use_qmm_nax_ksplit(allow_ksplit)`
+          (`MLX_NAX_KSPLIT`, opt-in default `0`; disabled when `MLX_QMV_BATCH_INVARIANT=1`
+          or `allow_ksplit=false` for prefill-row invariance coordination with `#71`).
+        - `FPQuantizedNAXBlockLoader::fetch_nvfp4` / `store_nvfp4`, double-buffered
+          `Ws` in `fp_qmm_t_impl` / `fp_qmm_t_nax`, and bit-manipulation
+          `dequantize_fp4_x4_scaled` + `6 <= M <= 8` (`M <= 8`) peeled 1-ahead prefetch
+          in `fp_qmv_nax` (`fp_quantized_nax.h`): vectorizes NVFP4 (`bits == 4,
+          group_size == 16, !has_global_scale`, 16-bit `Ws` storage width `Wtype = bfloat`
+          across `fp_qmm_t_nax`, `fp_gather_qmm_t_nax`, and `fp_gather_qmm_rhs_nax` for
+          all activation dtypes, plus 16-bit `fp_qmm_n_nax` when instantiated) weight/scale
+          loads and `half2` E2M1 dequantization (0-ULP bit-identical to stock over all
+          4,096 `(fp8_e4m3, fp4_e2m1)` pairs), guarded by `K > 0`, `K % 32 == 0`, and
+          16B `wl` / 2B `scales` alignment checks.
+        - `tests/nax_quantized_kernel_tests.cpp` logs GPU architecture and NAX status,
+          covers M5-routed affine K-split (split-K at K = 896, below the K from which
+          v0.33.0 takes `affine_qmv_nax`, and direct staged, asserting bitwise
+          prefix parity when K-split is off and bitwise K-split dispatch on NAX when
+          `MLX_NAX_KSPLIT=1` via the `nax_ksplit_enabled` ctest entry), unbatched/batched
+          double-buffered NVFP4 GEMM, `6 <= M <= 8` peeled QMV, NVFP4 MoE gather
+          (`fp_gather_qmm_t_nax` and `fp_gather_qmm_rhs_nax`), and genuinely misaligned
+          4B/1B offset fallback bitwise parity.
+      globs:
+        - "mlx/utils.h"
+        - "mlx/backend/metal/kernels.h"
+        - "mlx/backend/metal/jit_kernels.cpp"
+        - "mlx/backend/metal/nojit_kernels.cpp"
+        - "mlx/backend/metal/quantized.cpp"
+        - "mlx/backend/metal/kernels/quantized_nax.h"
+        - "mlx/backend/metal/kernels/fp_quantized_nax.h"
+        - "docs/src/usage/environment_variables.rst"
+        - "tests/nax_quantized_kernel_tests.cpp"
+        - "tests/CMakeLists.txt"
+        - ".github/workflows/fork-tests.yml"
     - title: "Run-time template of the head-dim split NAX attention"
       description: |
         Upstream's head-dim split attention (`attention_nax_dsplit`, the NAX full-attention
@@ -635,6 +710,14 @@ def:
         - "mlx/distributed/jaccl/lib/jaccl/ring_impl.h"
         - "mlx/distributed/jaccl/lib/jaccl/ring.cpp"
         - "mlx/backend/metal/scaled_dot_product_attention.cpp"
+    - title: "CPU reductions of empty arrays"
+      description: |
+        An empty-input CPU reduction fills its output with the operation's identity
+        before planning a reduction. A 4 GiB output previously reached a strided
+        reduction whose 32-bit loop counter wrapped to zero and wrote past the buffer.
+        The existing large-output regression and empty-array identity tests cover this.
+      globs:
+        - "mlx/backend/cpu/reduce.cpp"
     - title: "CPU qqmm refuses a global scale"
       description: |
         The CPU `QQMatmul` kernel has no global scale input. Upstream passes the scales to it,
@@ -687,6 +770,8 @@ def:
         `scheduler::DeferStreamErrors` guard, and `enqueue` does not throw while the guard
         lives on the thread. `synchronize` throws the error later. `eval` does not change.
         A C++ test stores the error first, so it fails without the fix on every run.
+        The failing task waits until its completion marker is queued, so the test's
+        setup cannot consume the error before the `async_eval` assertion.
       globs:
         - "mlx/scheduler.h"
         - "mlx/scheduler.cpp"
@@ -731,8 +816,12 @@ def:
         bounds, empty expert slots and masked-out output blocks), and a comment above it
         says so. `python/tests/test_threadgroup_clear.py` checks these rules on the kernel
         sources and checks that the helper zeroes whole arrays of odd sizes for odd
-        threadgroup sizes. The NAX kernels are not changed.
+        threadgroup sizes. The NAX kernels are not changed. On v0.33.0 the rule also covers
+        the partial sums of `affine_qmv_mma`, the float buffer of `hadamard_n` and the
+        split-KV attention kernel, whose rows past the query now guard their stores.
+        `tests/threadgroup_clear_tests.cpp` runs the helper check in the C++ suite.
       globs:
+        - "tests/threadgroup_clear_tests.cpp"
         - "mlx/backend/metal/kernels/arg_reduce.metal"
         - "mlx/backend/metal/kernels/conv.metal"
         - "mlx/backend/metal/kernels/cross_entropy.h"
@@ -800,7 +889,7 @@ def:
         section above, or when a section names files the fork no longer changes.
 
         `fork-tests.yml` builds the fork with Metal and runs its C++ and Python tests on
-        GitHub-hosted macOS runners. Two jobs build in parallel. One job builds the Python
+        macOS runners. Two jobs build in parallel. One job builds the Python
         wheel. The other job builds the C++ library and tests, and runs the C++ tests with the
         GPU and then with the CPU as the default device, and builds and runs the JACCL tests
         with simulated verbs (`tests/jaccl`). Then it runs the standalone allocation
@@ -812,24 +901,71 @@ def:
         profiles of all jobs into one report. The `setup` action pins its actions to full
         commit SHAs, because the organization blocks actions that are not pinned. The
         organization also blocks `hendrikmuhs/ccache-action`, so `setup` installs ccache with
-        Homebrew and restores the ccache files with `actions/cache`. The `fork-build-cache`
+        Homebrew and restores the ccache files with `actions/cache`. The macOS setup
+        also installs pinned Ninja 1.13.2 in its Python environment, so both CMake builds
+        have their selected generator. Native build jobs fetch the Apple Metal C++
+        headers with four bounded attempts, then check the exact size and SHA-256
+        before safe ZIP extraction. Both wheel and C++ builds use that verified
+        directory; CMake also pins the archive hash for other callers.
+        The `fork-build-cache`
         action saves the ccache files. It also keeps a cache of the compiled Metal kernels: the
         build jobs put `metal-cache/xcrun` first in `PATH`, and that script gives the kernel
         compile and link commands a cache. The key of a kernel is its preprocessed source,
         its arguments, the metal compiler version and the SDK build. The ccache key holds
-        the clang version, and ccache checks the compiler content of each object. Three Python tests check behavior that exists only in
+        the clang version, and ccache checks the compiler content of each object.
+
+        All eight Mac jobs in `fork-tests.yml` use native macOS ARM64 labels. Each
+        label names the job's VM size: the `python-cpu` shards ask for 12 vCPUs and
+        32 GiB (`darkbloom-macos-arm64-12x32`), the `python-gpu` shards for 4 vCPUs and
+        24 GiB, and the other jobs for 4 vCPUs and 16 GiB.
+        `FORKDIFF.md` (Job sizes) gives the data. Each Mac job runs the report-only
+        `.github/scripts/ci-resource-sampler.py`, which prints its memory and vCPU
+        peaks, and `.github/scripts/test-runner-sizes.py` (in Check Lint) fails when a
+        Mac job names no signed size. They wait for compatible capacity
+        without a hosted fallback. The Linux lint, ASAN/UBSAN, fork-diff check
+        and Pages renderer also use native-only labels. The sanitizer jobs use
+        the qualified compiler image and a tool preflight, retaining their
+        original test script within a 60-minute cap. The Fedora aarch64 job runs
+        the same Fedora script natively in the archived Fedora 42 container rootfs
+        under PRoot (`.github/scripts/fedora-proot/`); the Fedora x86_64 job and
+        the protected Pages publisher stay on GitHub-hosted runners.
+        `FORKDIFF.md` describes the qualification and watchdog time bounds.
+        `AGENTS.md` adds the "Working in our MLX forks" section permitting agent-assisted
+        contributions in Layr-Labs forks (`56e12b00` on `main`).
+        `darkbloom-watchdog.yml` remains unchanged;
+        a rerun keeps these static labels. On a Darkbloom Sandbox that has
+        no Darkbloom cache, `fork-build-cache` sets `CI_ACTIONS_CACHE=off` and every
+        cache step is skipped, so that the sandbox does not write GitHub's Actions
+        cache. The Darkbloom macOS image has Xcode 27.2 on macOS 27. No job selects
+        an Xcode. Lint uses a Python 3.12 virtual environment and keeps its pre-commit
+        cache separate by runner architecture. It skips Actions caching when the
+        sandbox has no Darkbloom cache.
+
+        The native CodeQL workflow remains disabled until the operator switches
+        from GitHub default setup and enables `CODEQL_NATIVE`. Its read-only ARM
+        scan uses the pinned CodeQL 2.27.4 bundle and the existing Actions, C/C++
+        and Python default query suites. A separate GitHub-hosted job validates
+        the same run's fingerprinted SARIF before uploading the original category
+        identities. It checks out and executes no repository source.
+
+        Three Python tests check behavior that exists only in
         the Metal backend (Winograd batch tiling, the Winograd switch and the FFT size limit),
         so they skip when the default device is not the GPU. Upstream's
         `test_init_reduce_large_output` skips only when the default device cannot hold its
         4 GiB output: on the GPU when `max_buffer_length` is less than 4 GiB, on the CPU when
-        `memory_size` is less than 16 GiB. The hosted `macos-26` runner caps Metal buffers at
+        `memory_size` is less than 16 GiB. The hosted `macos-26` runner capped Metal buffers at
         3.5 GiB. The test cannot be smaller: it is the regression test for ml-explore/mlx
         #4437, which needs 2^32 output elements (more than one 32-bit grid dimension), and
         bool outputs of one byte each give 4 GiB. David ruled on 2026-10-23 to keep this skip
-        and not to use a larger runner. When a Python test entry fails, the job prints the end of
+        and not to use a larger runner. A Darkbloom Sandbox caps a Metal buffer at half its memory
+        (12 GiB of the 24 GiB of the GPU shards), and the CPU shards have a `memory_size` of 32 GiB,
+        so the test runs there on the GPU and on the CPU. When a Python test entry fails, the job prints the end of
         its log at once. Upstream tests that run only a GPU path (forced fused SDPA, global-scale
         `qqmm` and `gather_qmm`) check on the CPU pass that the documented error is raised.
       globs:
+        - ".github/actionlint.yaml"
+        - ".github/scripts/fedora-proot/*"
+        - "CMakeLists.txt"
         - ".github/actions/build/action.yml"
         - ".github/actions/build-docs/action.yml"
         - ".github/actions/build-wheel/action.yml"
@@ -837,20 +973,32 @@ def:
         - ".github/actions/test-wheel/action.yml"
         - ".github/actions/test-windows/action.yml"
         - ".github/workflows/build_and_test.yml"
+        - ".github/workflows/codeql-native.yml"
         - ".github/workflows/documentation.yml"
         - ".github/workflows/release.yml"
         - ".github/workflows/update_bypass_list.yml"
         - ".github/scripts/find-eligible-contributors.js"
+        - ".github/scripts/codeql_artifacts.py"
+        - ".github/scripts/codeql_artifacts_test.py"
         - ".github/scripts/update-bypass-list.js"
+        - ".github/scripts/ci-resource-sampler.py"
+        - ".github/scripts/test-ci-resource-sampler.py"
+        - ".github/scripts/test-runner-sizes.py"
         - "scripts/check_forkdiff.py"
+        - "AGENTS.md"
         - "FORKDIFF.md"
+        - "docs/ci-codeql-native.md"
         - "README.md"
         - ".github/actions/setup/action.yml"
         - ".github/actions/fork-build-cache/action.yml"
         - ".github/scripts/fork-tests/metal-cache/xcrun"
         - ".github/scripts/fork-tests/python-shards.json"
         - ".github/scripts/fork-tests/python_shards.py"
+        - ".github/scripts/fork-tests/metal_cpp.py"
+        - ".github/scripts/fork-tests/test_metal_cpp.py"
         - ".github/workflows/fork-tests.yml"
+        - ".github/workflows/darkbloom-route.yml"
+        - ".github/workflows/darkbloom-watchdog.yml"
         - "python/tests/test_conv.py"
         - "python/tests/test_fft.py"
         - "python/tests/test_reduce.py"

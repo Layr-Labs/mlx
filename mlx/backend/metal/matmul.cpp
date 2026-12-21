@@ -62,7 +62,7 @@ ensure_batch_contiguous(const array& x, metal::Device& d, const Stream& s) {
 
   bool rc = true;
   for (int i = 0; i < x.ndim() - 3; i++) {
-    rc &= x.strides()[i + 1] * x.shape(i) == x.strides()[i];
+    rc &= x.strides()[i + 1] * x.shape(i + 1) == x.strides()[i];
   }
   if (rc) {
     auto stx = x.strides()[x.ndim() - 2];
@@ -231,18 +231,19 @@ void steel_matmul_regular_axpby_nax(
   }
 
   // Prepare kernel name
-  std::ostringstream kname;
+  std::string base_name;
+  base_name.reserve(80);
 
   // clang-format off
-  kname << "steel_gemm_fused_nax_"
-        << (transpose_a ? 't' : 'n')
-        << (transpose_b ? 't' : 'n')
-        << "_" << type_to_name(a)
-        << "_" << type_to_name(out)
-        << "_bm" << bm << "_bn" << bn << "_bk" << bk
-        << "_wm" << wm << "_wn" << wn; // clang-format on
-
-  std::string base_name = kname.str();
+  concatenate(
+      base_name,
+      "steel_gemm_fused_nax_",
+      (transpose_a ? 't' : 'n'),
+      (transpose_b ? 't' : 'n'),
+      '_', type_to_name(a),
+      '_', type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
 
   const bool has_batch = (batch_shape.size() > 1);
   const bool use_out_source = CHECK_AB && (alpha != 0.0f || beta != 1.0f);
@@ -260,15 +261,19 @@ void steel_matmul_regular_axpby_nax(
       {&align_K, MTL::DataType::DataTypeBool, 202},
   };
 
-  // clang-format off
-  kname << "_has_batch_" << (has_batch ? 't' : 'n')
-        << "_use_out_source_" << (use_out_source ? 't' : 'n')
-        << "_do_axpby_" << (do_axpby ? 't' : 'n')
-        << "_align_M_" << (align_M ? 't' : 'n')
-        << "_align_N_" << (align_N ? 't' : 'n')
-        << "_align_K_" << (align_K ? 't' : 'n'); // clang-format on
+  std::string hash_name;
+  hash_name.reserve(192);
 
-  std::string hash_name = kname.str();
+  // clang-format off
+  concatenate(
+      hash_name,
+      base_name,
+      "_has_batch_", (has_batch ? 't' : 'n'),
+      "_use_out_source_", (use_out_source ? 't' : 'n'),
+      "_do_axpby_", (do_axpby ? 't' : 'n'),
+      "_align_M_", (align_M ? 't' : 'n'),
+      "_align_N_", (align_N ? 't' : 'n'),
+      "_align_K_", (align_K ? 't' : 'n')); // clang-format on
 
   // Encode and dispatch kernel
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -390,20 +395,29 @@ void steel_matmul_regular_axpby(
 
   char devc = d.get_architecture().back();
   GEMM_TPARAM_MACRO(devc)
+  // Few rows: a 32x32 tile holds all rows and gives more threadgroups.
+  if (M <= 32 && static_cast<int64_t>(batch_size_out) * K * N >= (1 << 18)) {
+    bm = 32;
+    bn = 32;
+    bk = 16;
+    wm = 2;
+    wn = 2;
+  }
 
   // Prepare kernel name
-  std::ostringstream kname;
+  std::string base_name;
+  base_name.reserve(80);
 
   // clang-format off
-  kname << "steel_gemm_fused_"
-        << (transpose_a ? 't' : 'n')
-        << (transpose_b ? 't' : 'n')
-        << "_" << type_to_name(a)
-        << "_" << type_to_name(out)
-        << "_bm" << bm << "_bn" << bn << "_bk" << bk
-        << "_wm" << wm << "_wn" << wn; // clang-format on
-
-  std::string base_name = kname.str();
+  concatenate(
+      base_name,
+      "steel_gemm_fused_",
+      (transpose_a ? 't' : 'n'),
+      (transpose_b ? 't' : 'n'),
+      '_', type_to_name(a),
+      '_', type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
 
   const bool has_batch = (batch_shape.size() > 1);
   const bool use_out_source = CHECK_AB && (alpha != 0.0f || beta != 1.0f);
@@ -421,15 +435,19 @@ void steel_matmul_regular_axpby(
       {&align_K, MTL::DataType::DataTypeBool, 202},
   };
 
-  // clang-format off
-  kname << "_has_batch_" << (has_batch ? 't' : 'n')
-        << "_use_out_source_" << (use_out_source ? 't' : 'n')
-        << "_do_axpby_" << (do_axpby ? 't' : 'n')
-        << "_align_M_" << (align_M ? 't' : 'n')
-        << "_align_N_" << (align_N ? 't' : 'n')
-        << "_align_K_" << (align_K ? 't' : 'n'); // clang-format on
+  std::string hash_name;
+  hash_name.reserve(192);
 
-  std::string hash_name = kname.str();
+  // clang-format off
+  concatenate(
+      hash_name,
+      base_name,
+      "_has_batch_", (has_batch ? 't' : 'n'),
+      "_use_out_source_", (use_out_source ? 't' : 'n'),
+      "_do_axpby_", (do_axpby ? 't' : 'n'),
+      "_align_M_", (align_M ? 't' : 'n'),
+      "_align_N_", (align_N ? 't' : 'n'),
+      "_align_K_", (align_K ? 't' : 'n')); // clang-format on
 
   // Encode and dispatch kernel
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -563,24 +581,27 @@ void steel_gemm_splitk_axpby(
 
   bool mn_aligned = M % bm == 0 && N % bn == 0;
   bool k_aligned = K % bk == 0;
-  std::ostringstream kname;
+  std::string kname;
+  kname.reserve(128);
 
   // clang-format off
-  kname << "steel_gemm_splitk_"
-        << (transpose_a ? 't' : 'n')
-        << (transpose_b ? 't' : 'n')
-        << "_" << type_to_name(a)
-        << "_" << type_to_name(C_split)
-        << "_bm" << bm << "_bn" << bn << "_bk" << bk
-        << "_wm" << wm << "_wn" << wn
-        << "_MN_" << (mn_aligned ? "t" : "n") << "aligned"
-        << "_K_" << (k_aligned ? "t" : "n") << "aligned"; // clang-format on
+  concatenate(
+      kname,
+      "steel_gemm_splitk_",
+      (transpose_a ? 't' : 'n'),
+      (transpose_b ? 't' : 'n'),
+      '_', type_to_name(a),
+      '_', type_to_name(C_split),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn,
+      "_MN_", (mn_aligned ? 't' : 'n'), "aligned",
+      "_K_", (k_aligned ? 't' : 'n'), "aligned"); // clang-format on
 
   // Encode and dispatch gemm kernel
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = get_steel_gemm_splitk_kernel(
       /* metal::Device& d = */ d,
-      /* const std::string& kernel_name = */ kname.str(),
+      /* const std::string& kernel_name = */ kname,
       /* const array& in = */ a,
       /* const array& out = */ C_split,
       /* bool transpose_a = */ transpose_a,
@@ -627,11 +648,17 @@ void steel_gemm_splitk_axpby(
   {
     const bool do_axpby = CHECK_AB && (alpha != 1.0f || beta != 0.0f);
 
-    auto kernel_name = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-        type_to_name(C_split);
+    std::string kernel_name;
+    kernel_name.reserve(64);
+    concatenate(
+        kernel_name,
+        "steel_gemm_splitk_accum_",
+        type_to_name(out),
+        '_',
+        type_to_name(C_split));
 
     if (do_axpby) {
-      kernel_name = kernel_name + "_axbpy";
+      concatenate(kernel_name, "_axbpy");
     }
 
     auto kernel = get_steel_gemm_splitk_accum_kernel(
@@ -757,25 +784,30 @@ void steel_gemm_splitk_axpby_nax(
       {&align_M, MTL::DataType::DataTypeBool, 200},
       {&align_N, MTL::DataType::DataTypeBool, 201}};
 
-  std::ostringstream kname;
+  std::string base_name;
+  base_name.reserve(80);
 
   // clang-format off
-  kname << "steel_gemm_splitk_nax_"
-        << (transpose_a ? 't' : 'n')
-        << (transpose_b ? 't' : 'n')
-        << "_" << type_to_name(a)
-        << "_" << type_to_name(C_split)
-        << "_bm" << bm << "_bn" << bn << "_bk" << bk
-        << "_wm" << wm << "_wn" << wn; // clang-format on
+  concatenate(
+      base_name,
+      "steel_gemm_splitk_nax_",
+      (transpose_a ? 't' : 'n'),
+      (transpose_b ? 't' : 'n'),
+      '_', type_to_name(a),
+      '_', type_to_name(C_split),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
 
-  std::string base_name = kname.str();
+  std::string hash_name;
+  hash_name.reserve(128);
 
   // clang-format off
-  kname << "_align_M_" << (align_M ? 't' : 'n')
-        << "_align_N_" << (align_N ? 't' : 'n')
-        << "_align_K_" << (align_K ? 't' : 'n'); // clang-format on
-
-  std::string hash_name = kname.str();
+  concatenate(
+      hash_name,
+      base_name,
+      "_align_M_", (align_M ? 't' : 'n'),
+      "_align_N_", (align_N ? 't' : 'n'),
+      "_align_K_", (align_K ? 't' : 'n')); // clang-format on
 
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = get_steel_gemm_splitk_nax_kernel(
@@ -841,11 +873,17 @@ void steel_gemm_splitk_axpby_nax(
   {
     const bool do_axpby = CHECK_AB && (alpha != 1.0f || beta != 0.0f);
 
-    auto kernel_name = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-        type_to_name(C_split);
+    std::string kernel_name;
+    kernel_name.reserve(64);
+    concatenate(
+        kernel_name,
+        "steel_gemm_splitk_accum_",
+        type_to_name(out),
+        '_',
+        type_to_name(C_split));
 
     if (do_axpby) {
-      kernel_name = kernel_name + "_axbpy";
+      concatenate(kernel_name, "_axbpy");
     }
 
     auto kernel = get_steel_gemm_splitk_accum_kernel(
@@ -996,19 +1034,34 @@ void steel_matmul_axpby(
       (N <= 64 || (M <= 64 && transpose_b)) && out.dtype() != float32 &&
       (transpose_b || int64_t(K) * ldb <= INT_MAX)) {
     int sn = M < 2048 ? 1 : 2, ks = 4 / sn;
-    std::ostringstream kname;
-    kname << "steel_gemm_thin_nax_n" << (transpose_b ? 't' : 'n') << "_"
-          << type_to_name(out) << "_um2_un2_sm1_sn" << sn << "_ks" << ks;
-    auto base_name = kname.str();
+    std::string base_name;
+    base_name.reserve(64);
+    // clang-format off
+    concatenate(
+        base_name,
+        "steel_gemm_thin_nax_n", (transpose_b ? 't' : 'n'),
+        '_', type_to_name(out),
+        "_um2_un2_sm1_sn", sn, "_ks", ks); // clang-format on
     bool use_out_source = CHECK_AB && (alpha != 0.0f || beta != 1.0f);
     bool do_axpby = use_out_source && (alpha != 1.0f || beta != 1.0f);
     bool align_M = M % 32 == 0, align_N = N % (32 * sn) == 0;
     bool align_K = K % 64 == 0;
-    kname << "_" << use_out_source << do_axpby << align_M << align_N << align_K;
+    std::string hash_name;
+    hash_name.reserve(64);
+    // clang-format off
+    concatenate(
+        hash_name,
+        base_name,
+        '_',
+        (use_out_source ? '1' : '0'),
+        (do_axpby ? '1' : '0'),
+        (align_M ? '1' : '0'),
+        (align_N ? '1' : '0'),
+        (align_K ? '1' : '0')); // clang-format on
     auto kernel = get_steel_gemm_thin_nax_kernel(
         d,
         base_name,
-        kname.str(),
+        hash_name,
         {{&use_out_source, MTL::DataType::DataTypeBool, 100},
          {&do_axpby, MTL::DataType::DataTypeBool, 110},
          {&align_M, MTL::DataType::DataTypeBool, 200},
@@ -1155,15 +1208,18 @@ void dot_product(
   constexpr int items_per_thread = 32;
   constexpr int simd_groups = thread_group_size / 32;
   auto& compute_encoder = metal::get_command_encoder(s);
-  std::string kname = "dot_product_" + type_to_name(a);
+  std::string kname;
+  kname.reserve(64);
+
+  // clang-format off
   concatenate(
       kname,
-      "_it",
-      items_per_thread,
-      "_tg",
-      thread_group_size,
-      "_sg",
-      simd_groups);
+      "dot_product_",
+      type_to_name(a),
+      "_it", items_per_thread,
+      "_tg", thread_group_size,
+      "_sg", simd_groups); // clang-format on
+
   auto kernel = d.get_kernel(kname);
 
   int n = K;
@@ -1238,10 +1294,21 @@ void gemv_axbpy(
   int sm = 1, sn = 32;
   int bm = 1, bn = 1;
   int n_out_per_tgp;
-  std::ostringstream kname;
+  std::string kname;
+  kname.reserve(64);
 
   if (transpose_mat) {
-    if (in_vector_len >= 8192 && out_vector_len >= 2048) {
+    // Specialized kernel for very small outputs
+    tn = out_vector_len < tn ? 1 : tn;
+
+    // A long K with few outputs launches too few simdgroups to fill the GPU,
+    // so split K or use smaller threadgroups
+    bool large_mat = in_vector_len >= 8192 && out_vector_len >= 2048;
+    size_t n_simdgroups =
+        batch_size_out * ceildiv(out_vector_len, (large_mat ? 8 : 4) * tn);
+    bool few_simdgroups = tn == 4 && in_vector_len >= 256 && n_simdgroups < 128;
+
+    if (large_mat && !few_simdgroups) {
       sm = 4;
       sn = 8;
     } else {
@@ -1249,7 +1316,12 @@ void gemv_axbpy(
       sn = 4;
     }
 
-    if (out_vector_len >= 2048) {
+    if (few_simdgroups && out_vector_len < 1024) {
+      bm = 4;
+      bn = 2;
+    } else if (few_simdgroups && large_mat) {
+      bn = 8;
+    } else if (out_vector_len >= 2048) {
       bn = 16;
     } else if (out_vector_len >= 512) {
       bn = 4;
@@ -1257,11 +1329,8 @@ void gemv_axbpy(
       bn = 2;
     }
 
-    // Specialized kernel for very small outputs
-    tn = out_vector_len < tn ? 1 : tn;
-
     n_out_per_tgp = bn * sn * tn;
-    kname << "gemv_t_" << type_to_name(out);
+    concatenate(kname, "gemv_t_", type_to_name(out));
 
   } else {
     bm = out_vector_len >= 4096 ? 8 : 4;
@@ -1280,23 +1349,25 @@ void gemv_axbpy(
     tm = out_vector_len < tm ? 1 : tm;
 
     n_out_per_tgp = bm * sm * tm;
-    kname << "gemv_" << type_to_name(out);
+    concatenate(kname, "gemv_", type_to_name(out));
   }
 
   const bool do_axpby = CHECK_AB && (alpha != 1.0f || beta != 0.0f);
 
   // clang-format off
-  kname << "_bm" << bm << "_bn" << bn
-        << "_sm" << sm << "_sn" << sn
-        << "_tm" << tm << "_tn" << tn
-        << "_nc" << !contiguous_kernel
-        << "_axpby" << do_axpby; // clang-format on
+  concatenate(
+      kname,
+      "_bm", bm, "_bn", bn,
+      "_sm", sm, "_sn", sn,
+      "_tm", tm, "_tn", tn,
+      "_nc", (contiguous_kernel ? '0' : '1'),
+      "_axpby", (do_axpby ? '1' : '0')); // clang-format on
 
   // Encode and dispatch kernel
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = get_gemv_kernel(
       d,
-      kname.str(),
+      kname,
       out,
       transpose_mat,
       bm,
@@ -1392,7 +1463,7 @@ std::string gemv_wide_kernel_name(
     const char* prefix,
     const array& out,
     const GemvWideConfig& config) {
-  std::ostringstream kname;
+  std::ostringstream kname; // TODO: move to concat
   kname << prefix << type_to_name(out) << "_nv" << config.vecs_per_tg << "_kl"
         << config.k_lanes;
   return kname.str();
@@ -1417,6 +1488,11 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
     return std::nullopt;
   }
 
+  if ((out.dtype() != float16) && (out.dtype() != bfloat16) &&
+      (out.dtype() != float32)) {
+    return std::nullopt;
+  }
+
   auto all_aligned = [](const Strides& strides, int alignment) {
     return std::all_of(
         strides.begin(), strides.end(), [alignment](int64_t stride) {
@@ -1424,21 +1500,22 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
         });
   };
 
-  bool vec4_aligned = mat_offset % 8 == 0 && vec_offset % 8 == 0 &&
-      mat_ld % 4 == 0 && vec_ld % 4 == 0 && all_aligned(mat_batch_stride, 4) &&
+  int vec4_bytes = 4 * out.itemsize();
+  bool vec4_aligned = (mat_offset % vec4_bytes == 0) &&
+      (vec_offset % vec4_bytes == 0) && (mat_ld % 4 == 0) &&
+      (vec_ld % 4 == 0) && all_aligned(mat_batch_stride, 4) &&
       all_aligned(vec_batch_stride, 4);
 
   // Wide amortizes one matrix stream over several vectors; M == 1 has
   // nothing to amortize and stays with gemv.
-  if (M <= 1 || N <= 1 || K % 4 != 0 ||
-      (out.dtype() != float16 && out.dtype() != bfloat16) || !vec4_aligned) {
+  if ((M <= 1) || (N <= 1) || (K % 4 != 0) || !vec4_aligned) {
     return std::nullopt;
   }
 
-  // A register tile holds at most five vectors (wider collapses occupancy);
-  // M balances across passes that each re-stream the matrix, and a fourth
-  // pass no longer pays.
-  int passes = (M + 4) / 5;
+  // A register tile holds at most 5 vectors for half types, and 4 for float32,
+  // wider would collapse occupancy.
+  int tile_cap = (out.dtype() == float32) ? 4 : 5;
+  int passes = ceildiv(M, tile_cap);
   if (passes > 3) {
     return std::nullopt;
   }
@@ -1499,7 +1576,7 @@ bool gemv_wide(
   MTL::Size grid_dims(plan->grid_x, (N + 3) / 4, batch_size_out);
 
   std::string base_name = gemv_wide_kernel_name("gemv_wide_", out, *plan);
-  std::ostringstream hash_name;
+  std::ostringstream hash_name; // TODO: move to concat
   hash_name << base_name << "_nc" << has_batch << "_axpby" << do_axpby;
   metal::MTLFCList func_consts = {
       {&has_batch, MTL::DataType::DataTypeBool, 0},
@@ -1988,7 +2065,8 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     int sm = 1, sn = 32;
     int bm = 1, bn = 1;
     int n_out_per_tgp;
-    std::ostringstream kname;
+    std::string kname;
+    kname.reserve(80);
 
     if (transpose_mat) {
       sm = 8;
@@ -2002,7 +2080,7 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
       tn = out_vector_len < tn ? 1 : tn;
 
       n_out_per_tgp = bn * sn * tn;
-      kname << "gemv_t";
+      kname += "gemv_t";
 
     } else {
       if (block_size_ == 32) {
@@ -2019,21 +2097,24 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
       tm = out_vector_len < tm ? 1 : tm;
 
       n_out_per_tgp = bm * sm * tm;
-      kname << "gemv";
+      kname += "gemv";
     }
 
-    kname << "_outmask_" << out_mask_nm;
-    kname << "_opmask_" << op_mask_nm;
-    kname << "_" << type_to_name(out);
-    kname << "_bm" << bm << "_bn" << bn;
-    kname << "_sm" << sm << "_sn" << sn;
-    kname << "_tm" << tm << "_tn" << tn;
-    kname << "_nc" << !contiguous_kernel;
+    // clang-format off
+    concatenate(
+        kname,
+        "_outmask_", out_mask_nm,
+        "_opmask_", op_mask_nm,
+        '_', type_to_name(out),
+        "_bm", bm, "_bn", bn,
+        "_sm", sm, "_sn", sn,
+        "_tm", tm, "_tn", tn,
+        "_nc", (contiguous_kernel ? '0' : '1')); // clang-format on
 
     // Encode and dispatch kernel
     auto kernel = get_gemv_masked_kernel(
         d,
-        kname.str(),
+        kname,
         out,
         has_out_mask ? std::optional<array>{inputs[2]} : std::nullopt,
         has_op_mask ? std::optional<array>{inputs.back()} : std::nullopt,
@@ -2141,19 +2222,26 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   bool mn_aligned = M % bm == 0 && N % bn == 0;
   bool k_aligned = K % bk == 0;
 
-  std::ostringstream kname;
-  kname << "steel_gemm_block_outmask_" << out_mask_nm << "_opmask_"
-        << op_mask_nm << "_" << (transpose_a ? 't' : 'n')
-        << (transpose_b ? 't' : 'n') << "_" << type_to_name(a) << "_"
-        << type_to_name(out) << "_bm" << bm << "_bn" << bn << "_bk" << bk
-        << "_wm" << wm << "_wn" << wn << "_MN_" << (mn_aligned ? "t" : "n")
-        << "aligned"
-        << "_K_" << (k_aligned ? "t" : "n") << "aligned";
+  std::string kname;
+  kname.reserve(128);
+
+  // clang-format off
+  concatenate(
+      kname,
+      "steel_gemm_block_outmask_", out_mask_nm,
+      "_opmask_", op_mask_nm,
+      '_', (transpose_a ? 't' : 'n'), (transpose_b ? 't' : 'n'),
+      '_', type_to_name(a),
+      '_', type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn,
+      "_MN_", (mn_aligned ? 't' : 'n'), "aligned",
+      "_K_", (k_aligned ? 't' : 'n'), "aligned"); // clang-format on
 
   // Encode and dispatch kernel
   auto kernel = get_steel_gemm_masked_kernel(
       d,
-      kname.str(),
+      kname,
       out,
       has_out_mask ? std::optional<array>{inputs[2]} : std::nullopt,
       has_op_mask ? std::optional<array>{inputs.back()} : std::nullopt,
@@ -2311,24 +2399,16 @@ void gather_mm_rhs(
   // Define the kernel name
   std::string base_name;
   base_name.reserve(64);
+
+  // clang-format off
   concatenate(
       base_name,
       "steel_gather_mm_rhs_n",
       transpose_b ? 't' : 'n',
-      '_',
-      type_to_name(a),
-      '_',
-      type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      '_', type_to_name(a), 
+      '_', type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
 
   metal::MTLFCList func_consts = {
       {&align_N, MTL::DataType::DataTypeBool, 201},
@@ -2338,13 +2418,13 @@ void gather_mm_rhs(
   // And the kernel hash that includes the function constants
   std::string hash_name;
   hash_name.reserve(128);
+
+  // clang-format off
   concatenate(
       hash_name,
       base_name,
-      "_align_N_",
-      align_N ? 't' : 'n',
-      "_align_K_",
-      align_K ? 't' : 'n');
+      "_align_N_", align_N ? 't' : 'n',
+      "_align_K_", align_K ? 't' : 'n'); // clang-format on
 
   array offsets = gather_mm_offsets(indices, num_groups, M, d, s);
 
@@ -2454,24 +2534,16 @@ void gather_mm_rhs_nax(
   // Define the kernel name
   std::string base_name;
   base_name.reserve(64);
+
+  // clang-format off
   concatenate(
       base_name,
       "steel_gather_mm_rhs_nax_n",
       transpose_b ? 't' : 'n',
-      '_',
-      type_to_name(a),
-      '_',
-      type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      '_', type_to_name(a), 
+      '_', type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
 
   metal::MTLFCList func_consts = {
       {&align_N, MTL::DataType::DataTypeBool, 201},
@@ -2481,13 +2553,12 @@ void gather_mm_rhs_nax(
   // And the kernel hash that includes the function constants
   std::string hash_name;
   hash_name.reserve(128);
+  // clang-format off
   concatenate(
       hash_name,
       base_name,
-      "_align_N_",
-      align_N ? 't' : 'n',
-      "_align_K_",
-      align_K ? 't' : 'n');
+      "_align_N_", align_N ? 't' : 'n',
+      "_align_K_", align_K ? 't' : 'n'); // clang-format on
 
   array offsets = gather_mm_offsets(indices, num_groups, M, d, s);
 
@@ -2588,7 +2659,8 @@ void gather_mv(
   int sm = 1, sn = 32;
   int bm = 1, bn = 1;
   int n_out_per_tgp;
-  std::ostringstream kname;
+  std::string kname;
+  kname.reserve(64);
 
   if (transpose_mat) {
     if (in_vector_len >= 8192 && out_vector_len >= 2048) {
@@ -2611,7 +2683,7 @@ void gather_mv(
     tn = out_vector_len < tn ? 1 : tn;
 
     n_out_per_tgp = bn * sn * tn;
-    kname << "gemv_t_gather_" << type_to_name(out);
+    concatenate(kname, "gemv_t_gather_", type_to_name(out));
 
   } else {
     bm = out_vector_len >= 4096 ? 8 : 4;
@@ -2621,15 +2693,19 @@ void gather_mv(
     tm = out_vector_len < tm ? 1 : tm;
 
     n_out_per_tgp = bm * sm * tm;
-    kname << "gemv_gather_" << type_to_name(out);
+    concatenate(kname, "gemv_gather_", type_to_name(out));
   }
 
-  kname << "_bm" << bm << "_bn" << bn << "_sm" << sm << "_sn" << sn << "_tm"
-        << tm << "_tn" << tn;
+  // clang-format off
+  concatenate(
+      kname,
+      "_bm", bm, "_bn", bn,
+      "_sm", sm, "_sn", sn,
+      "_tm", tm, "_tn", tn); // clang-format on
 
   // Encode and dispatch kernel
   auto kernel = get_gemv_gather_kernel(
-      d, kname.str(), out, transpose_mat, bm, bn, sm, sn, tm, tn);
+      d, kname, out, transpose_mat, bm, bn, sm, sn, tm, tn);
   compute_encoder.set_compute_pipeline_state(kernel);
 
   int n_tgp = (out_vector_len + n_out_per_tgp - 1) / n_out_per_tgp;
@@ -2752,7 +2828,7 @@ bool gather_mm_wide(
 
   const bool do_axpby = false;
   std::string base_name = gemv_wide_kernel_name("gemv_wide_gather_", out, *cfg);
-  std::ostringstream hash_name;
+  std::ostringstream hash_name; // TODO: move to concat
   hash_name << base_name << "_axpby0";
   metal::MTLFCList func_consts = {
       {&do_axpby, MTL::DataType::DataTypeBool, 1},
@@ -2832,25 +2908,17 @@ void gather_mm(
   // Define the kernel name
   std::string base_name;
   base_name.reserve(128);
+
+  // clang-format off
   concatenate(
       base_name,
       "steel_gather_mm_",
       transpose_a ? 't' : 'n',
       transpose_b ? 't' : 'n',
-      "_",
-      type_to_name(a),
-      "_",
-      type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      "_", type_to_name(a),
+      "_", type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
 
   metal::MTLFCList func_consts = {
       {&has_batch, MTL::DataType::DataTypeBool, 10},
@@ -2862,17 +2930,15 @@ void gather_mm(
   // And the kernel hash that includes the function constants
   std::string hash_name;
   hash_name.reserve(128);
+
+  // clang-format off
   concatenate(
       hash_name,
       base_name,
-      "_has_batch_",
-      has_batch ? 't' : 'n',
-      "_align_M_",
-      align_M ? 't' : 'n',
-      "_align_N_",
-      align_N ? 't' : 'n',
-      "_align_K_",
-      align_K ? 't' : 'n');
+      "_has_batch_", has_batch ? 't' : 'n',
+      "_align_M_", align_M ? 't' : 'n',
+      "_align_N_", align_N ? 't' : 'n',
+      "_align_K_", align_K ? 't' : 'n'); // clang-format on
 
   // Get and set the kernel
   auto kernel = get_steel_gemm_gather_kernel(
@@ -2942,6 +3008,11 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& b = inputs[1];
   auto& lhs_indices = inputs[2];
   auto& rhs_indices = inputs[3];
+
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    return;
+  }
 
   // Return 0s if either input is empty
   if (a.size() == 0 || b.size() == 0) {
@@ -3068,24 +3139,15 @@ void segmented_mm(
     base_name += "nax_";
   }
 
+  // clang-format off
   concatenate(
       base_name,
       transpose_a ? 't' : 'n',
       transpose_b ? 't' : 'n',
-      "_",
-      type_to_name(a),
-      "_",
-      type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      "_", type_to_name(a),
+      "_", type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format off
 
   std::string hash_name;
   hash_name.reserve(128);
@@ -3167,6 +3229,19 @@ void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& b = inputs[1];
   auto& segments = inputs[2];
 
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    return;
+  }
+
+  // Return 0s if either input is empty
+  if (a.size() == 0 || b.size() == 0) {
+    array zero = array(0, a.dtype());
+    fill_gpu(zero, out, s);
+    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    return;
+  }
+
   out.set_data(allocator::malloc(out.nbytes()));
 
   // Extract shapes from inputs.
@@ -3175,6 +3250,10 @@ void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int K = a.shape(-1);
 
   segmented_mm(a, b, segments, out, M, N, K, d, s);
+}
+
+void GroupedMM::eval_gpu(const std::vector<array>&, array&) {
+  throw std::runtime_error("[GroupedMM::eval_gpu] Metal grouped_mm NYI.");
 }
 
 } // namespace mlx::core

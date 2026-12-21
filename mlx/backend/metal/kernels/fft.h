@@ -11,6 +11,7 @@
 #include "mlx/backend/metal/kernels/fft/radix.h"
 #include "mlx/backend/metal/kernels/fft/readwrite.h"
 #include "mlx/backend/metal/kernels/steel/defines.h"
+#include "mlx/backend/metal/kernels/utils.h"
 
 using namespace metal;
 
@@ -258,9 +259,11 @@ template <int tg_mem_size, typename in_T, typename out_T>
     constant const int64_t* in_strides
     [[buffer(10), function_constant(do_strided_load)]],
     uint3 elem [[thread_position_in_grid]],
-    uint3 grid [[threads_per_grid]]) {
+    uint3 grid [[threads_per_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using scalar_T = typename FFTIOTypeTraits<in_T, out_T>::scalar_T;
-  threadgroup vec<scalar_T, 2> shared_in[tg_mem_size];
+  alignas(16) threadgroup vec<scalar_T, 2> shared_in[tg_mem_size];
 
   thread ReadWriter<in_T, out_T> read_writer = ReadWriter<in_T, out_T>(
       in,
@@ -273,13 +276,11 @@ template <int tg_mem_size, typename in_T, typename out_T>
       grid,
       inv_);
 
-  if (read_writer.out_of_bounds()) {
-    return;
-  };
-
-  if (do_strided_load) {
+  // Threads past the batch take part in the barriers and the clear.
+  const bool in_bounds = !read_writer.out_of_bounds();
+  if (in_bounds && do_strided_load) {
     read_writer.load_general(batch_shape, in_strides, batch_ndim);
-  } else {
+  } else if (in_bounds) {
     read_writer.load();
   }
 
@@ -293,7 +294,10 @@ template <int tg_mem_size, typename in_T, typename out_T>
 
   perform_fft<scalar_T>(fft_idx, &p, m, n, buf);
 
-  read_writer.write();
+  if (in_bounds) {
+    read_writer.write();
+  }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_in);
 }
 
 template <int tg_mem_size, typename in_T, typename out_T>
@@ -314,7 +318,9 @@ template <int tg_mem_size, typename in_T, typename out_T>
     constant const int64_t* in_strides
     [[buffer(10), function_constant(do_strided_load)]],
     uint3 elem [[thread_position_in_grid]],
-    uint3 grid [[threads_per_grid]]) {
+    uint3 grid [[threads_per_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using scalar_T = typename FFTIOTypeTraits<in_T, out_T>::scalar_T;
   // Use Rader's algorithm to compute fast FFTs
   // when a prime factor `p` of `n` is greater than 13 but
@@ -339,7 +345,7 @@ template <int tg_mem_size, typename in_T, typename out_T>
   //
   // Rader's uses fewer operations than Bluestein's and so
   // is more accurate. It's also faster in most cases.
-  threadgroup vec<scalar_T, 2> shared_in[tg_mem_size];
+  alignas(16) threadgroup vec<scalar_T, 2> shared_in[tg_mem_size];
 
   thread ReadWriter<in_T, out_T> read_writer = ReadWriter<in_T, out_T>(
       in,
@@ -352,13 +358,11 @@ template <int tg_mem_size, typename in_T, typename out_T>
       grid,
       inv_);
 
-  if (read_writer.out_of_bounds()) {
-    return;
-  };
-
-  if (do_strided_load) {
+  // Threads past the batch take part in the barriers and the clear.
+  const bool in_bounds = !read_writer.out_of_bounds();
+  if (in_bounds && do_strided_load) {
     read_writer.load_general(batch_shape, in_strides, batch_ndim);
-  } else {
+  } else if (in_bounds) {
     read_writer.load();
   }
 
@@ -472,7 +476,10 @@ template <int tg_mem_size, typename in_T, typename out_T>
   p = rader_n;
   perform_fft<scalar_T>(fft_idx, &p, m, n, buf);
 
-  read_writer.write();
+  if (in_bounds) {
+    read_writer.write();
+  }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_in);
 }
 
 template <int tg_mem_size, typename in_T, typename out_T>
@@ -487,7 +494,9 @@ template <int tg_mem_size, typename in_T, typename out_T>
     constant const int& n,
     constant const int& batch_size,
     uint3 elem [[thread_position_in_grid]],
-    uint3 grid [[threads_per_grid]]) {
+    uint3 grid [[threads_per_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using scalar_T = typename FFTIOTypeTraits<in_T, out_T>::scalar_T;
   // Computes arbitrary length FFTs with Bluestein's algorithm
   //
@@ -498,7 +507,7 @@ template <int tg_mem_size, typename in_T, typename out_T>
   // Where w_k and w_q are precomputed on CPU in high precision as:
   //   w_k = np.exp(-1j * np.pi / n * (np.arange(-n + 1, n) ** 2))
   //   w_q = np.fft.fft(1/w_k[-n:])
-  threadgroup vec<scalar_T, 2> shared_in[tg_mem_size];
+  alignas(16) threadgroup vec<scalar_T, 2> shared_in[tg_mem_size];
 
   thread ReadWriter<in_T, out_T> read_writer = ReadWriter<in_T, out_T>(
       in,
@@ -511,10 +520,11 @@ template <int tg_mem_size, typename in_T, typename out_T>
       grid,
       inv_);
 
-  if (read_writer.out_of_bounds()) {
-    return;
-  };
-  read_writer.load_padded(length, w_k);
+  // Threads past the batch take part in the barriers and the clear.
+  const bool in_bounds = !read_writer.out_of_bounds();
+  if (in_bounds) {
+    read_writer.load_padded(length, w_k);
+  }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -567,7 +577,10 @@ template <int tg_mem_size, typename in_T, typename out_T>
     perform_fft<scalar_T>(fft_idx, &p, m, n, buf);
   }
 
-  read_writer.write_padded(length, w_k);
+  if (in_bounds) {
+    read_writer.write_padded(length, w_k);
+  }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_in);
 }
 
 template <
@@ -583,7 +596,9 @@ template <
     constant const int& n2,
     constant const int& batch_size,
     uint3 elem [[thread_position_in_grid]],
-    uint3 grid [[threads_per_grid]]) {
+    uint3 grid [[threads_per_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using scalar_T = typename FFTIOTypeTraits<in_T, out_T>::scalar_T;
   // Fast four step FFT implementation for powers of 2.
   int overall_n = n1 * n2;
@@ -594,7 +609,7 @@ template <
   int m = grid.z;
   int fft_idx = elem.z;
 
-  threadgroup vec<scalar_T, 2> shared_in[tg_mem_size];
+  alignas(16) threadgroup vec<scalar_T, 2> shared_in[tg_mem_size];
   threadgroup vec<scalar_T, 2>* buf = &shared_in[elem.y * n];
 
   using read_writer_t = ReadWriter<in_T, out_T, step, real>;
@@ -609,15 +624,19 @@ template <
       grid,
       inv_);
 
-  if (read_writer.out_of_bounds()) {
-    return;
-  };
-  read_writer.load_strided(stride, overall_n);
+  // Threads past the batch take part in the barriers and the clear.
+  const bool in_bounds = !read_writer.out_of_bounds();
+  if (in_bounds) {
+    read_writer.load_strided(stride, overall_n);
+  }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   int p = 1;
   perform_fft<scalar_T>(fft_idx, &p, m, n, buf);
 
-  read_writer.write_strided(stride, overall_n);
+  if (in_bounds) {
+    read_writer.write_strided(stride, overall_n);
+  }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, shared_in);
 }

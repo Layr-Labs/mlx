@@ -57,12 +57,14 @@ template <typename T, int N_READS = 8>
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint lsize [[threads_per_threadgroup]]) {
   constexpr int SIMD_SIZE = 32;
 
   // Initialize the registers and threadgroup memory
   float thread_x[N_READS] = {0};
-  threadgroup float local_buffer[SIMD_SIZE] = {0};
+  alignas(16) threadgroup float local_buffer[SIMD_SIZE] = {0};
   initialize_buffer(local_buffer, simd_lane_id, simd_group_id);
 
   // Advance the pointers
@@ -120,6 +122,7 @@ template <typename T, int N_READS = 8>
       out[i] = w[w_stride * i] * static_cast<T>(thread_x[i]) + b[b_stride * i];
     }
   }
+  clear_threadgroup_memory(lidx, lsize, local_buffer);
 }
 
 template <typename T, int N_READS = 4>
@@ -136,10 +139,11 @@ template <typename T, int N_READS = 4>
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   constexpr int SIMD_SIZE = 32;
 
-  threadgroup float local_buffer[SIMD_SIZE];
+  alignas(16) threadgroup float local_buffer[SIMD_SIZE];
   initialize_buffer(local_buffer, simd_lane_id, simd_group_id);
 
   x += gid * size_t(axis_size) + lid * N_READS;
@@ -203,6 +207,7 @@ template <typename T, int N_READS = 4>
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize, local_buffer);
 }
 
 template <typename T, int N_READS = 8>
@@ -218,7 +223,9 @@ template <typename T, int N_READS = 8>
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint lsize [[threads_per_threadgroup]]) {
   constexpr int SIMD_SIZE = 32;
 
   // Advance the input pointers
@@ -230,7 +237,7 @@ template <typename T, int N_READS = 8>
   float thread_x[N_READS] = {0};
   float thread_w[N_READS] = {0};
   float thread_g[N_READS] = {0};
-  threadgroup float local_buffer[3 * SIMD_SIZE];
+  alignas(16) threadgroup float local_buffer[3 * SIMD_SIZE];
   initialize_buffer<3>(local_buffer, simd_lane_id, simd_group_id);
 
   // Compute some variables for reading writing etc
@@ -306,6 +313,7 @@ template <typename T, int N_READS = 8>
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize, local_buffer);
 }
 
 template <typename T, int N_READS = 4>
@@ -322,7 +330,8 @@ template <typename T, int N_READS = 4>
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   constexpr int SIMD_SIZE = 32;
 
   // Advance the input pointers
@@ -330,7 +339,7 @@ template <typename T, int N_READS = 4>
   g += gid * size_t(axis_size) + lid * N_READS;
   w += w_stride * lid * N_READS;
 
-  threadgroup float local_buffer[3 * SIMD_SIZE];
+  alignas(16) threadgroup float local_buffer[3 * SIMD_SIZE];
   initialize_buffer<3>(local_buffer, simd_lane_id, simd_group_id);
 
   // Compute the mean
@@ -419,6 +428,7 @@ template <typename T, int N_READS = 4>
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize, local_buffer);
 }
 
 // clang-format off

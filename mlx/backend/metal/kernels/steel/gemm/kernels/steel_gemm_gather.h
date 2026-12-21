@@ -26,7 +26,9 @@ template <
     const constant int& num_groups [[buffer(5)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint3 tid [[threadgroup_position_in_grid]]) {
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using gemm_kernel = GEMMKernel<
       T,
       T,
@@ -48,6 +50,7 @@ template <
   int c_row;
   int group;
   short tgp_bm;
+  // The whole threadgroup returns here, before it uses threadgroup memory.
   if (params->tiles_n <= static_cast<int>(tid.x) ||
       !schedule_row_tile<BM>(
           offsets,
@@ -62,8 +65,8 @@ template <
   }
 
   // Prepare threadgroup memory
-  threadgroup T As[gemm_kernel::tgp_mem_size_a];
-  threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
+  alignas(16) threadgroup T As[gemm_kernel::tgp_mem_size_a];
+  alignas(16) threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
 
   const int c_col = tid.x * BN;
   const size_t c_row_long = size_t(c_row);
@@ -187,6 +190,7 @@ template <
   } else {
     mma_op.store_result_safe(C, params->ldd, short2(tgp_bn, tgp_bm));
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, As, Bs);
 }
 
 template <
@@ -217,7 +221,9 @@ template <
     const constant int64_t* batch_strides_b [[buffer(14)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint3 tid [[threadgroup_position_in_grid]]) {
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using gemm_kernel = GEMMKernel<
       T,
       T,
@@ -236,6 +242,7 @@ template <
   using loader_b_t = typename gemm_kernel::loader_b_t;
   using mma_t = typename gemm_kernel::mma_t;
 
+  // The whole threadgroup returns here, before it uses threadgroup memory.
   if (params->tiles_n <= static_cast<int>(tid.x) ||
       params->tiles_m <= static_cast<int>(tid.y)) {
     return;
@@ -259,8 +266,8 @@ template <
   C += params->batch_stride_d * tid.z;
 
   // Prepare threadgroup memory
-  threadgroup T As[gemm_kernel::tgp_mem_size_a];
-  threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
+  alignas(16) threadgroup T As[gemm_kernel::tgp_mem_size_a];
+  alignas(16) threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
 
   // Just make sure everybody's finished with the indexing math above.
   threadgroup_barrier(mem_flags::mem_none);
@@ -409,4 +416,5 @@ template <
       mma_op.store_result_safe(C, params->ldd, short2(tgp_bn, tgp_bm));
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, As, Bs);
 }

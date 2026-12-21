@@ -1850,7 +1850,9 @@ template <
     const constant int& M,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   static_assert(BN % 8 == 0, "BN should be divisible by 8");
   static_assert(TM == 1 || TM == 2, "qmv_mma takes at most 16 rows");
   static_assert(
@@ -2010,7 +2012,7 @@ template <
   }
 
   constexpr int tile_elems = TN * TM * 2;
-  threadgroup float Ps[(WK - 1) * tile_elems * 32];
+  alignas(16) threadgroup float Ps[(WK - 1) * tile_elems * 32];
   if (simd_gid > 0) {
     threadgroup float* p = Ps + (simd_gid - 1) * tile_elems * 32 + simd_lid;
     STEEL_PRAGMA_UNROLL
@@ -2054,6 +2056,7 @@ template <
       }
     }
   }
+  clear_threadgroup_memory(lid, lsize.x * lsize.y * lsize.z, Ps);
 }
 
 template <
@@ -2208,14 +2211,13 @@ template <
     const constant int64_t* b_strides [[buffer(15)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  (void)lid;
-
   constexpr int BK_padded = (BK + 16 / sizeof(T));
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup T Ws[BN * BK_padded];
 
   if (batched) {
     adjust_matrix_offsets<T>(
@@ -2251,6 +2253,7 @@ template <
       lid,
       simd_gid,
       simd_lid);
+  clear_threadgroup_memory(lid, lsize.x * lsize.y * lsize.z, Xs, Ws);
 }
 
 template <
@@ -2276,16 +2279,15 @@ template <
     const constant int& split_k_partition_stride [[buffer(9)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  (void)lid;
-
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup T Ws[BN * BK_padded];
 
   const int k_start = tid.z * k_partition_size;
   x += k_start;
@@ -2312,6 +2314,7 @@ template <
       lid,
       simd_gid,
       simd_lid);
+  clear_threadgroup_memory(lid, lsize.x * lsize.y * lsize.z, Xs, Ws);
 }
 
 template <
@@ -2343,15 +2346,14 @@ template <
     const constant int64_t* b_strides [[buffer(15)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  (void)lid;
-
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int BN_padded = (BN + 16 / sizeof(T));
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BK * BN_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup T Ws[BK * BN_padded];
 
   if (batched) {
     adjust_matrix_offsets<T>(
@@ -2374,6 +2376,7 @@ template <
 
   qmm_n_impl<T, group_size, bits, BM, BK, BN>(
       w, scales, biases, x, y, Xs, Ws, K, N, M, tid, lid, simd_gid, simd_lid);
+  clear_threadgroup_memory(lid, lsize.x * lsize.y * lsize.z, Xs, Ws);
 }
 
 template <typename T, int group_size, int bits, bool has_global_scale = false>
@@ -2598,14 +2601,13 @@ template <
     const constant int64_t* rhs_strides [[buffer(21)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  (void)lid;
-
   constexpr int BK_padded = (BK + 16 / sizeof(T));
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup T Ws[BN * BK_padded];
 
   adjust_matrix_offsets<T>(
       x,
@@ -2645,6 +2647,7 @@ template <
       lid,
       simd_gid,
       simd_lid);
+  clear_threadgroup_memory(lid, lsize.x * lsize.y * lsize.z, Xs, Ws);
 }
 
 template <
@@ -2682,15 +2685,14 @@ template <
     const constant int64_t* rhs_strides [[buffer(21)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  (void)lid;
-
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int BN_padded = (BN + 16 / sizeof(T));
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BK * BN_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup T Ws[BK * BN_padded];
 
   adjust_matrix_offsets<T>(
       x,
@@ -2716,6 +2718,7 @@ template <
       tid);
   qmm_n_impl<T, group_size, bits, BM, BK, BN>(
       w, scales, biases, x, y, Xs, Ws, K, N, M, tid, lid, simd_gid, simd_lid);
+  clear_threadgroup_memory(lid, lsize.x * lsize.y * lsize.z, Xs, Ws);
 }
 
 // Descriptor builder for the sorted expert-tile route. One thread per expert
@@ -2728,14 +2731,15 @@ template <int NE>
     device uint* count [[buffer(2)]],
     const constant int& M [[buffer(3)]],
     uint lid [[thread_index_in_threadgroup]],
+    uint lsize [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr uint expert_count = uint(NE);
   constexpr uint BM = 32;
   constexpr uint simdgroup_count = expert_count / 32;
-  threadgroup uint segment_starts[expert_count + 1];
-  threadgroup uint inclusive_tile_offsets[expert_count];
-  threadgroup uint violation_votes[simdgroup_count];
+  alignas(16) threadgroup uint segment_starts[expert_count + 1];
+  alignas(16) threadgroup uint inclusive_tile_offsets[expert_count];
+  alignas(16) threadgroup uint violation_votes[simdgroup_count];
 
   // One thread finds each expert's first sorted row. The last thread also
   // supplies the sentinel, so all NE+1 boundaries are ready after one barrier.
@@ -2846,6 +2850,8 @@ template <int NE>
     const uint row_count = min(BM, segment_starts[expert + 1] - row);
     descriptors[slot] = uint4(row, row_count, expert, 0);
   }
+  clear_threadgroup_memory(
+      lid, lsize, segment_starts, inclusive_tile_offsets, violation_votes);
 }
 
 template <
@@ -2868,14 +2874,15 @@ template <
     const constant int& N [[buffer(8)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   static_assert(BM == 32, "Gemma 4 expert tiles require BM=32");
   static_assert(BK == 32, "Gemma 4 expert tiles require BK=32");
   static_assert(BN == 32, "Gemma 4 expert tiles require BN=32");
 
-  // tid.y is uniform across the threadgroup. Empty capacity slots return
-  // before any threadgroup allocation is consumed by a microkernel barrier.
+  // tid.y is uniform. For an empty capacity slot, the whole threadgroup
+  // returns here, before it uses threadgroup memory.
   const uint descriptor_count = count[0];
   if (tid.y >= descriptor_count) {
     return;
@@ -2884,8 +2891,8 @@ template <
   constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
   constexpr int BK_padded = BK + 16 / sizeof(T);
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup T Ws[BN * BK_padded];
 
   const uint4 descriptor = descriptors[tid.y];
   const size_t row_start = size_t(descriptor.x);
@@ -2940,6 +2947,7 @@ template <
         simd_gid,
         simd_lid);
   }
+  clear_threadgroup_memory(lid, lsize.x * lsize.y * lsize.z, Xs, Ws);
 }
 
 template <
@@ -2965,6 +2973,8 @@ template <
     const constant int& K [[buffer(8)]],
     const constant int& num_groups [[buffer(9)]],
     uint3 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
   constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
@@ -2996,8 +3006,8 @@ template <
       group_size,
       bits>;
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded];
 
   // Compute the block
   const int K_w = K * bytes_per_pack / pack_factor;
@@ -3010,6 +3020,7 @@ template <
   int y_row;
   int group;
   short tgp_bm;
+  // The whole threadgroup returns here, before it uses threadgroup memory.
   if (!schedule_row_tile<BM>(
           offsets, num_groups, M, tid.y, simd_lane_id, y_row, group, tgp_bm)) {
     return;
@@ -3091,6 +3102,7 @@ template <
     }
     mma_op.store_result_safe(y, N, short2(tgp_bn, tgp_bm));
   }
+  clear_threadgroup_memory(lid, lsize.x * lsize.y * lsize.z, Xs, Ws);
 }
 
 template <typename T, int group_size, int bits, bool has_global_scale = false>

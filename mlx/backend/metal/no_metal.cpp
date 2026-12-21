@@ -25,6 +25,18 @@ device_info() {
       "[metal::device_info] Cannot get device info without metal backend");
 };
 
+void set_metallib_data(
+    const void*,
+    size_t,
+    void (*release)(void* context),
+    void* context) {
+  if (release != nullptr) {
+    release(context);
+  }
+  throw std::runtime_error(
+      "[metal::set_metallib_data] Cannot load a metallib without metal backend");
+}
+
 void set_metallib_path(const std::string& path) {}
 
 const std::string& get_metallib_path() {

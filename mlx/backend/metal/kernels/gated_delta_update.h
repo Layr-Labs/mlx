@@ -182,7 +182,9 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
     constant int& T [[buffer(8)]],
     uint3 thread_position_in_grid [[thread_position_in_grid]],
     uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   auto n = thread_position_in_grid.z;
   auto b_idx = n / Hv;
   auto hv_idx = n % Hv;
@@ -234,7 +236,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
   // tiles for WY form computation
   simdgroup_float8x8 KKtK_tile, KKt_tile;
 
-  threadgroup float gamma_all[C * 4];
+  alignas(16) threadgroup float gamma_all[C * 4];
   threadgroup float* gamma = gamma_all + sg_id * C;
 
   simdgroup_float8x8 I_tile = make_filled_simdgroup_matrix<float, 8>(0.f);
@@ -265,6 +267,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
   for (int kk = 0; kk < Dk; kk += 8) {
     simdgroup_store(S_tile[kk / 8], o_state + kk, Dk, ulong2(0, 0), true);
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, gamma_all);
 }
 
 /*

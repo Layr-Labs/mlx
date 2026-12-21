@@ -160,12 +160,15 @@ struct GEMVKernel {
     // Block position
     int out_row = tid.x * blockM + bm;
 
-    // Exit simdgroup if rows out of bound
-    if (out_row >= out_vec_size)
-      return;
+    // Rows out of bound and rows under a zero output mask skip the product,
+    // but stay for the threadgroup reduction so that all simdgroups reach the
+    // same barriers
+    bool active = out_row < out_vec_size;
 
     // Adjust tail simdgroup to ensure in bound reads
-    out_row = out_row + TM <= out_vec_size ? out_row : out_vec_size - TM;
+    if (active) {
+      out_row = out_row + TM <= out_vec_size ? out_row : out_vec_size - TM;
+    }
 
     // Prepare mask offsets
     const constant int* out_mask_strides = mask_strides;
@@ -188,10 +191,10 @@ struct GEMVKernel {
     T out_scale{1};
 
     // Check output mask
-    if (has_output_mask) {
+    if (has_output_mask && active) {
       auto mask_out = out_mask[out_mask_offset];
 
-      // Write zeros and return if mask is 0
+      // Write zeros if mask is 0
       if (!mask_out) {
         if (simdN == 0 && thrN == 0) {
           MLX_MTL_PRAGMA_UNROLL
@@ -199,8 +202,7 @@ struct GEMVKernel {
             out_vec[out_row + tm] = T(0.);
           }
         }
-
-        return;
+        active = false;
       }
 
       // Store scalar if multiplicative mask
@@ -209,9 +211,6 @@ struct GEMVKernel {
       }
     }
 
-    // Advance matrix
-    mat += out_row * matrix_ld;
-
     // Prepare for loop
     constexpr const uniform<int> loop_stride = make_uniform(blockN);
     const uniform<int> in_size = make_uniform(in_vec_size);
@@ -219,79 +218,84 @@ struct GEMVKernel {
     const uniform<int> last_iter = loop_stride * n_iter;
     const uniform<int> leftover = in_size - last_iter;
 
-    // Loop over in_vec in blocks of blockN
-    for (int i = 0; i < n_iter; ++i) {
-      if (!has_operand_mask ||
-          (bool(mat_mask[mat_mask_offset]) &&
-           bool(vec_mask[vec_mask_offset]))) {
-        T block_scale{1};
-        if (has_mul_operand_mask) {
-          block_scale =
-              T(mat_mask[mat_mask_offset]) * T(vec_mask[vec_mask_offset]);
-        }
+    if (active) {
+      // Advance matrix
+      mat += out_row * matrix_ld;
 
-        load_unsafe<AccT>(in_vec, v_coeff, bn);
+      // Loop over in_vec in blocks of blockN
+      for (int i = 0; i < n_iter; ++i) {
+        if (!has_operand_mask ||
+            (bool(mat_mask[mat_mask_offset]) &&
+             bool(vec_mask[vec_mask_offset]))) {
+          T block_scale{1};
+          if (has_mul_operand_mask) {
+            block_scale =
+                T(mat_mask[mat_mask_offset]) * T(vec_mask[vec_mask_offset]);
+          }
 
-        // Apply scale
-        if (has_mul_operand_mask) {
+          load_unsafe<AccT>(in_vec, v_coeff, bn);
+
+          // Apply scale
+          if (has_mul_operand_mask) {
+            MLX_MTL_PRAGMA_UNROLL
+            for (int tn = 0; tn < TN; tn++) {
+              v_coeff[tn] *= block_scale;
+            }
+          }
+
+          // Per thread work loop
+          int mat_offset = 0;
           MLX_MTL_PRAGMA_UNROLL
-          for (int tn = 0; tn < TN; tn++) {
-            v_coeff[tn] *= block_scale;
+          for (int tm = 0; tm < TM; tm++) {
+            // Load for the row
+            load_unsafe(mat, inter, mat_offset + bn);
+
+            // Accumulate results
+            MLX_MTL_PRAGMA_UNROLL
+            for (int tn = 0; tn < TN; tn++) {
+              result[tm] += inter[tn] * v_coeff[tn];
+            }
+
+            mat_offset += matrix_ld;
           }
         }
 
-        // Per thread work loop
-        int mat_offset = 0;
-        MLX_MTL_PRAGMA_UNROLL
-        for (int tm = 0; tm < TM; tm++) {
-          // Load for the row
-          load_unsafe(mat, inter, mat_offset + bn);
-
-          // Accumulate results
-          MLX_MTL_PRAGMA_UNROLL
-          for (int tn = 0; tn < TN; tn++) {
-            result[tm] += inter[tn] * v_coeff[tn];
-          }
-
-          mat_offset += matrix_ld;
-        }
+        bn += blockN;
+        mat_mask_offset += mat_mask_step;
+        vec_mask_offset += vec_mask_step;
       }
 
-      bn += blockN;
-      mat_mask_offset += mat_mask_step;
-      vec_mask_offset += vec_mask_step;
-    }
-
-    if (leftover > 0) {
-      if (!has_operand_mask ||
-          (bool(mat_mask[mat_mask_offset]) &&
-           bool(vec_mask[vec_mask_offset]))) {
-        T block_scale{1};
-        if (has_mul_operand_mask) {
-          block_scale =
-              T(mat_mask[mat_mask_offset]) * T(vec_mask[vec_mask_offset]);
-        }
-
-        load_safe<AccT>(in_vec, v_coeff, bn, in_size);
-
-        // Apply scale
-        if (has_mul_operand_mask) {
-          MLX_MTL_PRAGMA_UNROLL
-          for (int tn = 0; tn < TN; tn++) {
-            v_coeff[tn] *= block_scale;
+      if (leftover > 0) {
+        if (!has_operand_mask ||
+            (bool(mat_mask[mat_mask_offset]) &&
+             bool(vec_mask[vec_mask_offset]))) {
+          T block_scale{1};
+          if (has_mul_operand_mask) {
+            block_scale =
+                T(mat_mask[mat_mask_offset]) * T(vec_mask[vec_mask_offset]);
           }
-        }
 
-        // Per thread work loop
-        MLX_MTL_PRAGMA_UNROLL
-        for (int tm = 0; tm < TM; tm++) {
-          // Load for the row
-          load_safe(&mat[tm * matrix_ld], inter, bn, in_size);
+          load_safe<AccT>(in_vec, v_coeff, bn, in_size);
 
-          // Accumulate results
+          // Apply scale
+          if (has_mul_operand_mask) {
+            MLX_MTL_PRAGMA_UNROLL
+            for (int tn = 0; tn < TN; tn++) {
+              v_coeff[tn] *= block_scale;
+            }
+          }
+
+          // Per thread work loop
           MLX_MTL_PRAGMA_UNROLL
-          for (int tn = 0; tn < TN; tn++) {
-            result[tm] += inter[tn] * v_coeff[tn];
+          for (int tm = 0; tm < TM; tm++) {
+            // Load for the row
+            load_safe(&mat[tm * matrix_ld], inter, bn, in_size);
+
+            // Accumulate results
+            MLX_MTL_PRAGMA_UNROLL
+            for (int tn = 0; tn < TN; tn++) {
+              result[tm] += inter[tn] * v_coeff[tn];
+            }
           }
         }
       }
@@ -338,7 +342,7 @@ struct GEMVKernel {
     }
 
     // Write outputs
-    if (simdN == 0 && thrN == 0) {
+    if (active && simdN == 0 && thrN == 0) {
       MLX_MTL_PRAGMA_UNROLL
       for (int tm = 0; tm < TM; tm++) {
         out_vec[out_row + tm] = static_cast<T>(result[tm]);
@@ -462,11 +466,15 @@ struct GEMVTKernel {
 
     T out_scale{1};
 
+    // Columns out of bound and columns under a zero output mask skip the
+    // product, but reach the same barriers as the other simdgroups
+    bool active = out_col < out_vec_size;
+
     // Check output mask
     if (has_output_mask) {
       auto mask_out = out_mask[out_mask_offset];
 
-      // Write zeros and return if mask is 0
+      // Write zeros if mask is 0
       if (!mask_out) {
         if (cm == 0 && out_col < out_vec_size) {
           if (out_col + TN <= out_vec_size) {
@@ -480,8 +488,7 @@ struct GEMVTKernel {
             }
           }
         }
-
-        return;
+        active = false;
       }
 
       // Store scalar if multiplicative mask
@@ -498,15 +505,17 @@ struct GEMVTKernel {
     const uniform<int> leftover = in_size - last_iter;
 
     // Edgecase handling
-    if (out_col < out_vec_size) {
+    if (active) {
       out_col = (out_col + TN) <= out_vec_size ? out_col : out_vec_size - TN;
+    }
 
-      // Per thread accumulation main loop
-      for (int i = 0; i < n_iter; ++i) {
-        // Adding a threadgroup_barrier improves performance slightly
-        // This is possibly it may help exploit cache better
-        threadgroup_barrier(mem_flags::mem_none);
+    // Per thread accumulation main loop
+    for (int i = 0; i < n_iter; ++i) {
+      // Adding a threadgroup_barrier improves performance slightly
+      // This is possibly it may help exploit cache better
+      threadgroup_barrier(mem_flags::mem_none);
 
+      if (active) {
         if (!has_operand_mask ||
             (bool(mat_mask[mat_mask_offset]) &&
              bool(vec_mask[vec_mask_offset]))) {
@@ -539,38 +548,38 @@ struct GEMVTKernel {
             }
           }
         }
-
-        bm += blockM;
-        mat_mask_offset += mat_mask_step;
-        vec_mask_offset += vec_mask_step;
       }
 
-      if (leftover > 0) {
-        if (!has_operand_mask ||
-            (bool(mat_mask[mat_mask_offset]) &&
-             bool(vec_mask[vec_mask_offset]))) {
-          T block_scale{1};
+      bm += blockM;
+      mat_mask_offset += mat_mask_step;
+      vec_mask_offset += vec_mask_step;
+    }
+
+    if (active && leftover > 0) {
+      if (!has_operand_mask ||
+          (bool(mat_mask[mat_mask_offset]) &&
+           bool(vec_mask[vec_mask_offset]))) {
+        T block_scale{1};
+        if (has_mul_operand_mask) {
+          block_scale =
+              T(mat_mask[mat_mask_offset]) * T(vec_mask[vec_mask_offset]);
+        }
+
+        for (int tm = 0; tm < TM && bm + tm < in_vec_size; tm++) {
+          v_coeff[tm] = static_cast<AccT>(in_vec[bm + tm]);
+
           if (has_mul_operand_mask) {
-            block_scale =
-                T(mat_mask[mat_mask_offset]) * T(vec_mask[vec_mask_offset]);
+            v_coeff[tm] *= block_scale;
           }
 
-          for (int tm = 0; tm < TM && bm + tm < in_vec_size; tm++) {
-            v_coeff[tm] = static_cast<AccT>(in_vec[bm + tm]);
+          MLX_MTL_PRAGMA_UNROLL
+          for (int tn = 0; tn < TN; tn++) {
+            inter[tn] = mat[(bm + tm) * marix_ld + out_col + tn];
+          }
 
-            if (has_mul_operand_mask) {
-              v_coeff[tm] *= block_scale;
-            }
-
-            MLX_MTL_PRAGMA_UNROLL
-            for (int tn = 0; tn < TN; tn++) {
-              inter[tn] = mat[(bm + tm) * marix_ld + out_col + tn];
-            }
-
-            MLX_MTL_PRAGMA_UNROLL
-            for (int tn = 0; tn < TN; tn++) {
-              result[tn] += v_coeff[tm] * inter[tn];
-            }
+          MLX_MTL_PRAGMA_UNROLL
+          for (int tn = 0; tn < TN; tn++) {
+            result[tn] += v_coeff[tm] * inter[tn];
           }
         }
       }
@@ -617,7 +626,7 @@ struct GEMVTKernel {
     }
 
     // Threadgroup accumulation and writing out results
-    if (cm == 0 && out_col < out_vec_size) {
+    if (active && cm == 0) {
       MLX_MTL_PRAGMA_UNROLL
       for (int j = 0; j < TN; j++) {
         out_vec[out_col + j] = static_cast<T>(result[j]);
@@ -660,10 +669,12 @@ template <
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using gemv_kernel =
       GEMVKernel<T, out_mask_t, op_mask_t, BM, BN, SM, SN, TM, TN>;
-  threadgroup float tgp_memory
+  alignas(16) threadgroup float tgp_memory
       [gemv_kernel::tgp_mem_size == 0 ? 1 : gemv_kernel::tgp_mem_size];
 
   constexpr bool has_operand_mask = !metal::is_same_v<op_mask_t, nomask_t>;
@@ -726,6 +737,9 @@ template <
       lid,
       simd_gid,
       simd_lid);
+  if constexpr (gemv_kernel::needs_tgp_reduction) {
+    clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, tgp_memory);
+  }
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -762,10 +776,12 @@ template <
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using gemv_kernel =
       GEMVTKernel<T, out_mask_t, op_mask_t, BM, BN, SM, SN, TM, TN>;
-  threadgroup float tgp_memory
+  alignas(16) threadgroup float tgp_memory
       [gemv_kernel::tgp_mem_size == 0 ? 1 : gemv_kernel::tgp_mem_size];
 
   constexpr bool has_operand_mask = !metal::is_same_v<op_mask_t, nomask_t>;
@@ -828,4 +844,7 @@ template <
       lid,
       simd_gid,
       simd_lid);
+  if constexpr (gemv_kernel::needs_tgp_reduction) {
+    clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, tgp_memory);
+  }
 }

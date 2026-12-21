@@ -261,7 +261,8 @@ template <
     uint3 lid [[thread_position_in_threadgroup]],
     uint3 lsize [[threads_per_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]]) {
   constexpr int simd_size = 32;
   Op op;
 
@@ -276,7 +277,7 @@ template <
   // Allocate memory
   U prefix = Op::init;
   U values[N_READS];
-  threadgroup U simdgroup_sums[32];
+  alignas(16) threadgroup U simdgroup_sums[32];
 
   // Loop over the reduced axis in blocks of size ceildiv(axis_size,
   // N_READS*lsize)
@@ -403,6 +404,7 @@ template <
     threadgroup_barrier(mem_flags::mem_threadgroup);
     prefix = simdgroup_sums[0];
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, simdgroup_sums);
 }
 
 template <
@@ -423,7 +425,9 @@ template <
     uint3 gsize [[threadgroups_per_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   constexpr int simd_size = 32;
   constexpr int BM = 32;
   constexpr int BN = 32;
@@ -432,7 +436,7 @@ template <
   constexpr int n_scans = BN / n_simds;
   Op op;
 
-  threadgroup U read_buffer[BM * BN_pad];
+  alignas(16) threadgroup U read_buffer[BM * BN_pad];
   U values[n_scans];
   U prefix[n_scans];
   for (int i = 0; i < n_scans; i++) {
@@ -520,4 +524,5 @@ template <
       }
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, read_buffer);
 }

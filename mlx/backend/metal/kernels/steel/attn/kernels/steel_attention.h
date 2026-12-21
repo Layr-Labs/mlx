@@ -91,7 +91,9 @@ template <
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) { // clang-format on
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) { // clang-format on
 
   // Pacifying compiler
   (void)lid;
@@ -183,8 +185,8 @@ template <
   constexpr bool q_in_registers = (WN == 2) && (BK == 32 || sizeof(T) == 4);
   constexpr short q_tgp_mem_s = q_in_registers ? 1 : BQ * (BD + padQ);
 
-  threadgroup T Q_smem[q_tgp_mem_s];
-  threadgroup T KV_smem[tgp_mem_s];
+  alignas(16) threadgroup T Q_smem[q_tgp_mem_s];
+  alignas(16) threadgroup T KV_smem[tgp_mem_s];
 
   threadgroup T* Qs = Q_smem;
   threadgroup T* Ks = KV_smem;
@@ -609,13 +611,14 @@ template <
   if (!align_Q && int(tid.x) == (params->NQ_aligned)) {
     auto dst_tile_dims = short2(BVh - sn, params->qL_rem - (tm + sm));
 
-    if (dst_tile_dims.x <= 0 || dst_tile_dims.y <= 0)
-      return;
-
-    Otile.template store_safe<T, 1, 1>(O, params->O_strides[2], dst_tile_dims);
+    if (dst_tile_dims.x > 0 && dst_tile_dims.y > 0) {
+      Otile.template store_safe<T, 1, 1>(
+          O, params->O_strides[2], dst_tile_dims);
+    }
   } else {
     Otile.template store<T, 1, 1>(O, params->O_strides[2]);
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, Q_smem, KV_smem);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -643,7 +646,9 @@ template <
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
-    uint3 tpg [[threadgroups_per_grid]]) { // clang-format on
+    uint3 tpg [[threadgroups_per_grid]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) { // clang-format on
 
   constexpr short kFragSize = 8;
   constexpr int BV = BD;
@@ -669,7 +674,7 @@ template <
   constexpr short tgp_mem_1 = BK * (BV + padV);
   constexpr short tgp_mem_s = tgp_mem_0 > tgp_mem_1 ? tgp_mem_0 : tgp_mem_1;
 
-  threadgroup T KV_smem[tgp_mem_s];
+  alignas(16) threadgroup T KV_smem[tgp_mem_s];
   threadgroup T* Ks = KV_smem;
   threadgroup T* Vs = KV_smem;
 
@@ -897,22 +902,23 @@ template <
   sum_score *= keep;
   Otile.template row_bin_op<MulOp>(&keep);
 
-  if (!row_valid) {
-    return;
-  }
+  // Rows past the query take part in the clear.
+  if (row_valid) {
+    const int64_t idx =
+        (int64_t(batch) * params->H + kv_head * gqa) * qL + row;
+    if (d_half == 0 && sn == 0) {
+      sums[idx * blocks + split] = sum_score;
+      maxs[idx * blocks + split] = max_score * M_LN2_F;
+    }
 
-  const int64_t idx = (int64_t(batch) * params->H + kv_head * gqa) * qL + row;
-  if (d_half == 0 && sn == 0) {
-    sums[idx * blocks + split] = sum_score;
-    maxs[idx * blocks + split] = max_score * M_LN2_F;
-  }
-
-  O += (idx * blocks + split) * BD + d_half * BVh + sn;
-  STEEL_PRAGMA_UNROLL
-  for (short id = 0; id < TVh; id++) {
+    O += (idx * blocks + split) * BD + d_half * BVh + sn;
     STEEL_PRAGMA_UNROLL
-    for (short jj = 0; jj < 2; jj++) {
-      O[id * kFragSize + jj] = Otile.frag_at(0, id)[jj];
+    for (short id = 0; id < TVh; id++) {
+      STEEL_PRAGMA_UNROLL
+      for (short jj = 0; jj < 2; jj++) {
+        O[id * kFragSize + jj] = Otile.frag_at(0, id)[jj];
+      }
     }
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, KV_smem);
 }

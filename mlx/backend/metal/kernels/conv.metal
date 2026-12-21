@@ -199,7 +199,9 @@ template <typename T>
     uint3 lid [[thread_position_in_threadgroup]],
     uint3 gid [[thread_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   constexpr int tc = 8;
   constexpr int tw = 8;
   constexpr int th = 4;
@@ -210,7 +212,7 @@ template <typename T>
   constexpr int TGW = tw * 2 + 6;
   constexpr int TGC = tc;
 
-  threadgroup T ins[TGH * TGW * TGC];
+  alignas(16) threadgroup T ins[TGH * TGW * TGC];
 
   const int n_tgblocks_h = (params.oS[0] + th - 1) / th;
   const int n = tid.z / n_tgblocks_h;
@@ -283,13 +285,12 @@ template <typename T>
   }
   threadgroup_barrier(mem_flags::mem_none);
 
-  if (oh >= params.oS[0] || ow >= params.oS[1]) {
-    return;
+  if (oh < params.oS[0] && ow < params.oS[1]) {
+    out += n * params.out_strides[0] + oh * params.out_strides[1] +
+        ow * params.out_strides[2];
+    out[c] = static_cast<T>(o);
   }
-
-  out += n * params.out_strides[0] + oh * params.out_strides[1] +
-      ow * params.out_strides[2];
-  out[c] = static_cast<T>(o);
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, ins);
 }
 
 #define instantiate_depthconv2d(iname, itype) \
@@ -399,9 +400,11 @@ winograd_conv_2d_weight_transform(
     device T* wt_out [[buffer(1)]],
     const constant int& C [[buffer(2)]],
     const constant int& O [[buffer(3)]],
-    uint tid [[threadgroup_position_in_grid]],
+    uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]) {
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   using WGT = WinogradTransforms<M, R, 8>;
 
   // Get lane position in simdgroup
@@ -420,7 +423,7 @@ winograd_conv_2d_weight_transform(
   Gt.thread_elements()[1] = WGT::wt_transform[sn + 1][sm];
 
   // Move to the correct output filter
-  size_t ko = BO * tid + simd_group_id;
+  size_t ko = BO * tid.x + simd_group_id;
   wt_in += ko * R * R * C;
 
   // wt_out is stored transposed (A x A x C x O)
@@ -430,7 +433,7 @@ winograd_conv_2d_weight_transform(
   device T* wt_out_1 = wt_out + size_t(ohw_1) * C * O + ko;
 
   // Prepare shared memory
-  threadgroup T Ws[BO][R][R][BC];
+  alignas(16) threadgroup T Ws[BO][R][R][BC];
 
   // Loop over C
   for (int bc = 0; bc < C; bc += BC) {
@@ -462,6 +465,7 @@ winograd_conv_2d_weight_transform(
     wt_out_0 += BC * O;
     wt_out_1 += BC * O;
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, Ws);
 }
 
 #define instantiate_winograd_conv_2d_weight_transform_base(name, itype, bc)   \
@@ -472,9 +476,11 @@ winograd_conv_2d_weight_transform(
       device itype* wt_out [[buffer(1)]],                                     \
       const constant int& C [[buffer(2)]],                                    \
       const constant int& O [[buffer(3)]],                                    \
-      uint tid [[threadgroup_position_in_grid]],                              \
+      uint3 tid [[threadgroup_position_in_grid]],                             \
       uint simd_group_id [[simdgroup_index_in_threadgroup]],                  \
-      uint simd_lane_id [[thread_index_in_simdgroup]]);
+      uint simd_lane_id [[thread_index_in_simdgroup]],                        \
+      uint lidx [[thread_index_in_threadgroup]],                              \
+      uint3 lsize [[threads_per_threadgroup]]);
 
 template <typename T, int BC, int WM, int WN, int M = 6, int R = 3>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void
@@ -486,7 +492,9 @@ winograd_conv_2d_input_transform(
     uint3 lid [[thread_position_in_threadgroup]],
     uint3 tgp_per_grid [[threadgroups_per_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]) {
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   (void)lid;
 
   using WGT = WinogradTransforms<M, R, 8>;
@@ -541,7 +549,7 @@ winograd_conv_2d_input_transform(
       inp_out + ohw_1 * N_TILES * params.C + tile_id * params.C;
 
   // Prepare shared memory
-  threadgroup T Is[A][A][BC];
+  alignas(16) threadgroup T Is[A][A][BC];
 
   // Loop over C
   for (int bc = 0; bc < params.C; bc += BC) {
@@ -572,6 +580,7 @@ winograd_conv_2d_input_transform(
     inp_out_0 += BC;
     inp_out_1 += BC;
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, Is);
 }
 
 #define instantiate_winograd_conv_2d_input_transform(name, itype, bc)        \
@@ -585,7 +594,9 @@ winograd_conv_2d_input_transform(
       uint3 lid [[thread_position_in_threadgroup]],                          \
       uint3 tgp_per_grid [[threadgroups_per_grid]],                          \
       uint simd_group_id [[simdgroup_index_in_threadgroup]],                 \
-      uint simd_lane_id [[thread_index_in_simdgroup]]);
+      uint simd_lane_id [[thread_index_in_simdgroup]],                       \
+      uint lidx [[thread_index_in_threadgroup]],                             \
+      uint3 lsize [[threads_per_threadgroup]]);
 
 template <typename T, int BO, int WM, int WN, int M = 6, int R = 3>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void
@@ -597,7 +608,9 @@ winograd_conv_2d_output_transform(
     uint3 lid [[thread_position_in_threadgroup]],
     uint3 tgp_per_grid [[threadgroups_per_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]) {
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint lidx [[thread_index_in_threadgroup]],
+    uint3 lsize [[threads_per_threadgroup]]) {
   (void)lid;
 
   using WGT = WinogradTransforms<M, R, 8>;
@@ -656,7 +669,7 @@ winograd_conv_2d_output_transform(
       out_in + ohw_1 * N_TILES * params.O + tile_id * params.O;
 
   // Prepare shared memory
-  threadgroup T Os[M][M][BO];
+  alignas(16) threadgroup T Os[M][M][BO];
 
   // Loop over O
   for (int bo = 0; bo < params.O; bo += BO) {
@@ -693,6 +706,7 @@ winograd_conv_2d_output_transform(
     out_in_0 += BO;
     out_in_1 += BO;
   }
+  clear_threadgroup_memory(lidx, lsize.x * lsize.y * lsize.z, Os);
 }
 
 #define instantiate_winograd_conv_2d_output_transform(name, itype, bo)        \
@@ -706,7 +720,9 @@ winograd_conv_2d_output_transform(
       uint3 lid [[thread_position_in_threadgroup]],                           \
       uint3 tgp_per_grid [[threadgroups_per_grid]],                           \
       uint simd_group_id [[simdgroup_index_in_threadgroup]],                  \
-      uint simd_lane_id [[thread_index_in_simdgroup]]);
+      uint simd_lane_id [[thread_index_in_simdgroup]],                        \
+      uint lidx [[thread_index_in_threadgroup]],                              \
+      uint3 lsize [[threads_per_threadgroup]]);
 
 // clang-format off
 #define instantiate_winograd_conv_2d(name, itype)                     \

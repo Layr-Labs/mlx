@@ -32,7 +32,8 @@ if(MLX_BUILD_METAL)
     gptoss_mxfp4_tests.cpp
     quantized_tile_tests.cpp
     qmv_batch_invariant_tests.cpp
-    nax_quantized_kernel_tests.cpp)
+    nax_quantized_kernel_tests.cpp
+    threadgroup_clear_tests.cpp)
   # MLX reads MLX_QMV_BATCH_INVARIANT once in each process, so this entry runs
   # the case again in a new process with the switch on. The tests entries run it
   # with the switch off. The entry fails also if no test case has this name.
@@ -101,6 +102,23 @@ target_link_options(tests PRIVATE ${SANITIZER_LINK_FLAGS})
 
 doctest_discover_tests(tests)
 add_test(NAME tests COMMAND tests)
+
+# The default library loads once in each process, so each case of the
+# set_metallib_data test runs in a fresh process.
+if(MLX_BUILD_METAL)
+  add_executable(metallib_data_metal
+                 ${PROJECT_SOURCE_DIR}/tests/standalone/metallib_data_metal.cpp)
+  target_link_libraries(metallib_data_metal PRIVATE mlx)
+  target_compile_definitions(
+    metallib_data_metal
+    PRIVATE
+      MLX_TEST_METALLIB="${CMAKE_BINARY_DIR}/mlx/backend/metal/kernels/mlx.metallib"
+  )
+  foreach(case bytes refused late twice empty c-abi)
+    add_test(NAME metallib_data_metal.${case} COMMAND metallib_data_metal
+                                                      ${case})
+  endforeach()
+endif()
 
 # The standalone tests of the process allocation cap. The cap is install-once in
 # each process, so these tests are not in the tests binary. Each ctest entry

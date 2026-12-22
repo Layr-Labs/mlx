@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "doctest/doctest.h"
+#include "mlx/backend/metal/gptoss_mxfp4_policy.h"
 #include "mlx/mlx.h"
 
 using namespace mlx::core;
@@ -29,80 +30,115 @@ struct ScopedPrefillTile {
 };
 } // namespace
 
+TEST_CASE("gptoss mxfp4 policy admits 32 and 128 experts only") {
+  CHECK(metal::gptoss_mxfp4_supported_experts(32));
+  CHECK(metal::gptoss_mxfp4_supported_experts(128));
+  for (int experts : {0, 1, 16, 64, 256}) {
+    CHECK(!metal::gptoss_mxfp4_supported_experts(experts));
+  }
+
+  CHECK(metal::gptoss_mxfp4_decode_fast_tail(nullptr, "applegpu_g16s"));
+  CHECK(!metal::gptoss_mxfp4_decode_fast_tail(nullptr, "applegpu_g17s"));
+  CHECK(metal::gptoss_mxfp4_decode_fast_tail("1", "applegpu_g17s"));
+  CHECK(!metal::gptoss_mxfp4_decode_fast_tail("0", "applegpu_g16s"));
+  CHECK(!metal::gptoss_mxfp4_decode_fast_tail("true", "applegpu_g16s"));
+
+  const auto legacy = metal::gptoss_mxfp4_prefill_tile(nullptr);
+  CHECK(legacy.bm == 16);
+  CHECK(legacy.bn == 32);
+  CHECK(legacy.bk == 32);
+  const auto fast = metal::gptoss_mxfp4_prefill_tile("m32n32k32");
+  CHECK(fast.bm == 32);
+  CHECK(fast.bn == 32);
+  CHECK(fast.bk == 32);
+  CHECK(fast.wm == 2);
+  CHECK(fast.wn == 2);
+}
+
 TEST_CASE(
     "gptoss mxfp4 prefill tiles preserve expert boundaries and partial rows") {
-  constexpr int E = 32, N = 2880, K = 2880;
-  auto packed = reshape(
-      multiply(
-          arange(E * N * K / 8, uint32, Device::gpu),
-          array(uint32_t{2654435761}),
-          Device::gpu),
-      {E, N, K / 8});
-  auto scales = full({E, N, K / 32}, array(uint8_t{126}), Device::gpu);
-  eval(packed, scales);
+  constexpr int N = 2880, K = 2880;
+  for (int E : {32, 128}) {
+    auto packed = reshape(
+        multiply(
+            arange(E * N * (K / 8), uint32, Device::gpu),
+            array(uint32_t{2654435761}),
+            Device::gpu),
+        {E, N, K / 8},
+        Device::gpu);
+    auto scales = full({E, N, K / 32}, array(uint8_t{126}), Device::gpu);
+    eval(packed, scales);
 
-  for (const auto dtype : {float32, bfloat16}) {
-    for (int rows : {128, 131, 257}) {
-      std::vector<uint32_t> ids(rows);
-      for (int i = 0; i < rows; ++i)
-        ids[i] = (i * E) / rows;
-      const array indices(ids.data(), {rows});
-      auto x = astype(
-          reshape(
-              sin(arange(rows * K, float32, Device::gpu) * array(0.017f),
-                  Device::gpu),
-              {rows, 1, K}),
-          dtype,
-          Device::gpu);
-      array reference(0.0f);
-      {
-        ScopedPrefillTile tile("legacy");
-        reference = gather_qmm(
-            x,
-            packed,
-            scales,
-            std::nullopt,
-            std::nullopt,
-            indices,
-            true,
-            32,
-            4,
-            "mxfp4",
-            std::nullopt,
-            true,
+    const std::vector<int> row_cases =
+        E == 32 ? std::vector<int>{128, 131, 257} : std::vector<int>{512, 515};
+    for (const auto dtype : {float32, bfloat16}) {
+      for (int rows : row_cases) {
+        std::vector<uint32_t> ids(rows);
+        for (int i = 0; i < rows; ++i)
+          ids[i] = (i * E) / rows;
+        const array indices(ids.data(), {rows});
+        auto x = astype(
+            reshape(
+                sin(multiply(
+                        arange(rows * K, float32, Device::gpu),
+                        array(0.017f),
+                        Device::gpu),
+                    Device::gpu),
+                {rows, 1, K},
+                Device::gpu),
+            dtype,
             Device::gpu);
-        eval(reference);
-      }
-      for (const auto* name : {"m32n32k32"}) {
-        ScopedPrefillTile tile(name);
-        const auto actual = gather_qmm(
-            x,
-            packed,
-            scales,
-            std::nullopt,
-            std::nullopt,
-            indices,
-            true,
-            32,
-            4,
-            "mxfp4",
-            std::nullopt,
-            true,
-            Device::gpu);
-        eval(actual);
-        INFO("tile=", name, " rows=", rows, " dtype=", dtype);
-        const auto delta =
-            abs(astype(actual, float32) - astype(reference, float32));
-        const float worst = max(delta).item<float>();
-        const float magnitude =
-            max(abs(astype(reference, float32))).item<float>();
-        CHECK(std::isfinite(worst));
-        CHECK(
-            worst <=
-            (dtype == float32 ? 1e-4f : 0.016f) * std::max(1.0f, magnitude));
+        array reference(0.0f);
+        {
+          ScopedPrefillTile tile("legacy");
+          reference = gather_qmm(
+              x,
+              packed,
+              scales,
+              std::nullopt,
+              std::nullopt,
+              indices,
+              true,
+              32,
+              4,
+              "mxfp4",
+              std::nullopt,
+              true,
+              Device::gpu);
+          eval(reference);
+        }
+        for (const auto* name : {"m32n32k32"}) {
+          ScopedPrefillTile tile(name);
+          const auto actual = gather_qmm(
+              x,
+              packed,
+              scales,
+              std::nullopt,
+              std::nullopt,
+              indices,
+              true,
+              32,
+              4,
+              "mxfp4",
+              std::nullopt,
+              true,
+              Device::gpu);
+          eval(actual);
+          INFO("E=", E, " tile=", name, " rows=", rows, " dtype=", dtype);
+          const auto delta =
+              abs(astype(actual, float32) - astype(reference, float32));
+          const float worst = max(delta).item<float>();
+          const float magnitude =
+              max(abs(astype(reference, float32))).item<float>();
+          CHECK(std::isfinite(worst));
+          CHECK(
+              worst <=
+              (dtype == float32 ? 1e-4f : 0.016f) * std::max(1.0f, magnitude));
+        }
       }
     }
   }
+  clear_cache();
 }
 
 namespace {
@@ -123,44 +159,67 @@ struct ScopedDecodeFastTail {
 } // namespace
 
 TEST_CASE("gptoss mxfp4 fast gather covers the final 320 input values") {
-  constexpr int E = 32, N = 2880, K = 2880;
-  auto packed = reshape(
-      multiply(
-          arange(E * N * K / 8, uint32, Device::gpu),
-          array(uint32_t{2654435761}),
-          Device::gpu),
-      {E, N, K / 8});
-  auto scales = full({E, N, K / 32}, array(uint8_t{126}), Device::gpu);
-  eval(packed, scales);
-  for (const auto dtype : {float32, bfloat16}) {
-    for (int batch : {1, 2, 4, 8}) {
-      std::vector<uint32_t> lhs_ids(batch * 4), rhs_ids(batch * 4);
-      for (int row = 0; row < batch; ++row) {
-        for (int expert = 0; expert < 4; ++expert) {
-          lhs_ids[row * 4 + expert] = row;
-          rhs_ids[row * 4 + expert] = (row * 7 + expert * 5) % E;
-        }
-      }
-      const array lhs(lhs_ids.data(), {batch, 4});
-      const array rhs(rhs_ids.data(), {batch, 4});
-      for (bool tail_edges_only : {true, false}) {
-        std::vector<float> values(batch * K, 0.0f);
+  constexpr int N = 2880, K = 2880;
+  for (int E : {32, 128}) {
+    auto packed = reshape(
+        multiply(
+            arange(E * N * (K / 8), uint32, Device::gpu),
+            array(uint32_t{2654435761}),
+            Device::gpu),
+        {E, N, K / 8},
+        Device::gpu);
+    auto scales = full({E, N, K / 32}, array(uint8_t{126}), Device::gpu);
+    eval(packed, scales);
+    const std::vector<int> batch_cases =
+        E == 32 ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1, 4};
+    for (const auto dtype : {float32, bfloat16}) {
+      for (int batch : batch_cases) {
+        std::vector<uint32_t> lhs_ids(batch * 4), rhs_ids(batch * 4);
         for (int row = 0; row < batch; ++row) {
-          if (tail_edges_only) {
-            values[row * K + 2559] = 0.75f;
-            values[row * K + 2560] = 0.25f;
-            values[row * K + 2879] = -0.5f;
-          } else {
-            for (int k = 0; k < K; ++k)
-              values[row * K + k] = std::sin((row * K + k) * 0.017f);
+          for (int expert = 0; expert < 4; ++expert) {
+            lhs_ids[row * 4 + expert] = row;
+            rhs_ids[row * 4 + expert] = E == 32
+                ? (row * 7 + expert * 5) % E
+                : (row * 31 + expert * 37 + E - 1) % E;
           }
         }
-        auto x =
-            astype(array(values.data(), {batch, 1, K}), dtype, Device::gpu);
-        array reference(0.0f);
-        {
-          ScopedDecodeFastTail flag("0");
-          reference = gather_qmm(
+        const array lhs(lhs_ids.data(), {batch, 4});
+        const array rhs(rhs_ids.data(), {batch, 4});
+        for (bool tail_edges_only : {true, false}) {
+          std::vector<float> values(batch * K, 0.0f);
+          for (int row = 0; row < batch; ++row) {
+            if (tail_edges_only) {
+              values[row * K + 2559] = 0.75f;
+              values[row * K + 2560] = 0.25f;
+              values[row * K + 2879] = -0.5f;
+            } else {
+              for (int k = 0; k < K; ++k)
+                values[row * K + k] = std::sin((row * K + k) * 0.017f);
+            }
+          }
+          auto x =
+              astype(array(values.data(), {batch, 1, K}), dtype, Device::gpu);
+          array reference(0.0f);
+          {
+            ScopedDecodeFastTail flag("0");
+            reference = gather_qmm(
+                x,
+                packed,
+                scales,
+                std::nullopt,
+                lhs,
+                rhs,
+                true,
+                32,
+                4,
+                "mxfp4",
+                std::nullopt,
+                false,
+                Device::gpu);
+            eval(reference);
+          }
+          ScopedDecodeFastTail flag("1");
+          const auto actual = gather_qmm(
               x,
               packed,
               scales,
@@ -174,45 +233,32 @@ TEST_CASE("gptoss mxfp4 fast gather covers the final 320 input values") {
               std::nullopt,
               false,
               Device::gpu);
-          eval(reference);
-        }
-        ScopedDecodeFastTail flag("1");
-        const auto actual = gather_qmm(
-            x,
-            packed,
-            scales,
-            std::nullopt,
-            lhs,
-            rhs,
-            true,
-            32,
-            4,
-            "mxfp4",
-            std::nullopt,
-            false,
-            Device::gpu);
-        eval(actual);
-        INFO(
-            "batch=",
-            batch,
-            " dtype=",
-            dtype,
-            " tail_edges_only=",
-            tail_edges_only);
-        if (tail_edges_only) {
-          CHECK(array_equal(actual, reference).item<bool>());
-        } else {
-          const auto delta =
-              abs(astype(actual, float32) - astype(reference, float32));
-          const float worst = max(delta).item<float>();
-          const float magnitude =
-              max(abs(astype(reference, float32))).item<float>();
-          CHECK(std::isfinite(worst));
-          CHECK(
-              worst <=
-              (dtype == float32 ? 1e-4f : 0.016f) * std::max(1.0f, magnitude));
+          eval(actual);
+          INFO(
+              "E=",
+              E,
+              " batch=",
+              batch,
+              " dtype=",
+              dtype,
+              " tail_edges_only=",
+              tail_edges_only);
+          if (tail_edges_only) {
+            CHECK(array_equal(actual, reference).item<bool>());
+          } else {
+            const auto delta =
+                abs(astype(actual, float32) - astype(reference, float32));
+            const float worst = max(delta).item<float>();
+            const float magnitude =
+                max(abs(astype(reference, float32))).item<float>();
+            CHECK(std::isfinite(worst));
+            CHECK(
+                worst <= (dtype == float32 ? 1e-4f : 0.016f) *
+                    std::max(1.0f, magnitude));
+          }
         }
       }
     }
   }
+  clear_cache();
 }

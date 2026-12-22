@@ -1872,14 +1872,13 @@ void gather_qmv(
   bool fast = N % bn == 0 && K % qmv_fast_k_alignment(bits) == 0;
   bool fast_tail = false;
   if (mode == "mxfp4" && group_size == 32 && bits == 4 && !global_scale &&
-      w.ndim() == 3 && w.shape(0) == 32 && K == 2880 &&
-      (N == 2880 || N == 5760) &&
+      w.ndim() == 3 && metal::gptoss_mxfp4_supported_experts(w.shape(0)) &&
+      K == 2880 && (N == 2880 || N == 5760) &&
       (x.dtype() == float32 || x.dtype() == bfloat16)) {
-    const char* option = std::getenv("MLX_GPTOSS_MXFP4_DECODE_FAST_TAIL");
     const std::string_view physical_arch =
         d.mtl_device()->architecture()->name()->utf8String();
-    fast_tail = option ? std::string_view(option) == "1"
-                       : physical_arch == "applegpu_g16s";
+    fast_tail = metal::gptoss_mxfp4_decode_fast_tail(
+        std::getenv("MLX_GPTOSS_MXFP4_DECODE_FAST_TAIL"), physical_arch);
   }
   concatenate(
       kname,
@@ -2417,8 +2416,8 @@ bool gather_qmm_rhs(
   int wm = 1, wn = 2;
 
   if (mode == "mxfp4" && transpose && group_size == 32 && bits == 4 &&
-      w.ndim() == 3 && w.shape(0) == 32 && K == 2880 &&
-      (N == 2880 || N == 5760) && M >= 64 &&
+      w.ndim() == 3 && metal::gptoss_mxfp4_supported_experts(w.shape(0)) &&
+      K == 2880 && (N == 2880 || N == 5760) && M >= 64 &&
       (x.dtype() == float32 || x.dtype() == bfloat16)) {
     const auto tile = metal::gptoss_mxfp4_prefill_tile(
         std::getenv("MLX_GPTOSS_MXFP4_PREFILL_TILE"));

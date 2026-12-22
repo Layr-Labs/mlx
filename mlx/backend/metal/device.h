@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -24,6 +25,7 @@ using MTLFCList =
     std::vector<std::tuple<const void*, MTL::DataType, NS::UInteger>>;
 
 class Device;
+class KernelWarmer;
 
 // A set of buffer pointers for the encoder's hazard tracking. A small set is
 // a vector with a linear search; a larger set also gets an open addressing
@@ -349,6 +351,13 @@ class MLX_API Device {
 
   void clear_library(const std::string& name);
 
+  // See kernel_warmup.h.
+  void warm_kernels(const void* list, size_t size, int threads);
+  void record_kernels(const std::string& path);
+  // The active warm-up, or null.
+  std::shared_ptr<KernelWarmer> kernel_warmer();
+  std::shared_ptr<KernelWarmer> take_kernel_warmer();
+
   MTL::ComputePipelineState* get_kernel(
       const std::string& base_name,
       MTL::Library* mtl_lib,
@@ -444,6 +453,8 @@ class MLX_API Device {
   std::shared_mutex kernel_mtx_;
   std::shared_mutex library_mtx_;
   std::unordered_map<std::string, NS::SharedPtr<MTL::Library>> library_map_;
+  std::mutex warmer_mtx_;
+  std::shared_ptr<KernelWarmer> warmer_;
   NS::SharedPtr<MTL::Library> default_library_;
   bool gemma4_expert_qmm_requested_{false};
   bool gemma4_expert_qmm_trust_sorted_{false};

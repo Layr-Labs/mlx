@@ -15,6 +15,7 @@
 #include "mlx/backend/common/utils.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/event.h"
+#include "mlx/backend/metal/kernel_warmer.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/metallib_data.h"
 #include "mlx/backend/metal/utils.h"
@@ -1016,7 +1017,20 @@ MTL::Library* Device::get_library(
     return it->second.get();
   }
 
-  auto mtl_lib = build_library_(builder(), compile_options);
+  const auto source = builder();
+  const auto start = KernelRecorder::Clock::now();
+  NS::SharedPtr<MTL::Library> mtl_lib;
+  if (auto warmer = kernel_warmer()) {
+    mtl_lib = warmer->take_library(source, compile_options);
+  }
+  const bool warm = static_cast<bool>(mtl_lib);
+  if (!warm) {
+    mtl_lib = build_library_(source, compile_options);
+  }
+  if (auto recorder = KernelRecorder::active()) {
+    recorder->library(
+        mtl_lib.get(), name, source, compile_options, start, warm);
+  }
   library_map_.insert({name, mtl_lib});
   return mtl_lib.get();
 }
@@ -1060,13 +1074,31 @@ MTL::ComputePipelineState* Device::get_kernel_(
 
   auto pool = new_scoped_memory_pool();
 
-  // Pull kernel from library
-  auto mtl_function = get_function_(base_name, hash_name, func_consts, mtl_lib);
+  const auto start = KernelRecorder::Clock::now();
+  NS::SharedPtr<MTL::ComputePipelineState> kernel;
+  if (auto warmer = kernel_warmer(); warmer && linked_functions.empty()) {
+    kernel = warmer->take_pipeline(mtl_lib, base_name, hash_name, func_consts);
+  }
+  const bool warm = static_cast<bool>(kernel);
+  if (!warm) {
+    // Pull kernel from library
+    auto mtl_function =
+        get_function_(base_name, hash_name, func_consts, mtl_lib);
 
-  // Compile kernel to compute pipeline
-  auto mtl_linked_funcs = get_linked_functions_(linked_functions);
-  auto kernel =
-      get_kernel_(hash_name, mtl_function.get(), mtl_linked_funcs.get());
+    // Compile kernel to compute pipeline
+    auto mtl_linked_funcs = get_linked_functions_(linked_functions);
+    kernel = get_kernel_(hash_name, mtl_function.get(), mtl_linked_funcs.get());
+  }
+  if (auto recorder = KernelRecorder::active()) {
+    recorder->pipeline(
+        mtl_lib,
+        base_name,
+        hash_name,
+        func_consts,
+        linked_functions.size(),
+        start,
+        warm);
+  }
 
   // Add kernel to cache
   kernel_map_.insert({hash_name, kernel});

@@ -93,6 +93,27 @@ if(MLX_BUILD_METAL)
   endforeach()
 endif()
 
+# A process compiles each kernel once, so each case of the kernel warm-up test
+# runs in a fresh process.
+if(MLX_BUILD_METAL)
+  add_executable(kernel_warmup_metal
+                 ${PROJECT_SOURCE_DIR}/tests/standalone/kernel_warmup_metal.cpp)
+  target_link_libraries(kernel_warmup_metal PRIVATE mlx)
+  foreach(
+    case
+    used
+    early
+    stopped
+    other-source
+    other-options
+    other-function
+    broken-source
+    bad-list)
+    add_test(NAME kernel_warmup_metal.${case} COMMAND kernel_warmup_metal
+                                                      ${case})
+  endforeach()
+endif()
+
 # The standalone tests of the process allocation cap. The cap is install-once in
 # each process, so these tests are not in the tests binary. Each ctest entry
 # runs in a fresh process, and the Metal test runs one case in each process.

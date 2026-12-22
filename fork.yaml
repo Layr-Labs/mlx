@@ -150,13 +150,13 @@ def:
         - ".github/workflows/fork-tests.yml"
     - title: "GPT-OSS MXFP4 decode: masked-tail gathered qmv"
       description: |
-        GPT-OSS 20B gathered MXFP4 decode has K=2880, which misses the fast vector kernel's
+        GPT-OSS 20B and 120B gathered MXFP4 decode has K=2880, which misses the fast vector kernel's
         512-element alignment and fell to the general path. `fp_gather_qmv_fast_tail` runs five
         full blocks plus a 320-value tail read only by the participating lanes, preserving FP32
         accumulation and the gathered indices/strides. It is enabled automatically only on the
         physical M4 Max architecture (`applegpu_g16s`) for the exact MXFP4/group-32/4-bit,
-        E=32, K=2880, N=2880|5760, FP32/BF16 shape; `MLX_GPTOSS_MXFP4_DECODE_FAST_TAIL=0`
-        restores the original route and `MLX_GPTOSS_MXFP4_PREFILL_TILE=m32n32k32` opts into a
+        E=32|128, K=2880, N=2880|5760, FP32/BF16 shape; `MLX_GPTOSS_MXFP4_DECODE_FAST_TAIL=1|0`
+        forces or disables the route and `MLX_GPTOSS_MXFP4_PREFILL_TILE=m32n32k32` opts into a
         separately measured prefill tile (`gptoss_mxfp4_policy.h`). (PR #14)
         `fp_quantized.metal` also builds the two m32n32k32 prefill-tile kernels (float and
         bfloat16) ahead of time, so CMake builds with the default `MLX_METAL_JIT=OFF` can load
